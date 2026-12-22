@@ -1001,7 +1001,7 @@ func TestPerbaikan7_Uji42PertanyaanDanKunciSQL(t *testing.T) {
 			}},
 		// 18. Ekuitas, persediaan, piutang, hutang, dan laba rugi riil (Uji b: sama persis dengan /api/aset/live + AsetPertumbuhan.vue)
 		{18, "App", "Berapa ekuitas, persediaan, dan laba rugi riil per hari ini?",
-			map[string]interface{}{"mode": "agregasi", "sumber": []string{"aset"}, "start": "2026-12-01", "end": "2026-12-22", "date": "2026-12-22", "topik": "Posisi Aset & Laba Riil"},
+			map[string]interface{}{"mode": "agregasi", "sumber": []string{"aset"}, "start": "2026-12-01", "end": "2026-12-22", "date": "2026-12-22", "prive_mulai": "2026-12-01", "topik": "Posisi Aset & Laba Riil"},
 			fmt.Sprintf("Ekuitas=%s, Persediaan=%s, Laba=%s", FormatRupiah(asetLiveMap["aset_bersih"].(float64)), FormatRupiah(kunciPersediaanTotal), FormatRupiah((asetLiveMap["aset_bersih"].(float64)-asetPrevMap["aset_bersih"].(float64))+asetLiveApp["prive_bulan_ini"].(float64))),
 			func(_ *TanyaResult, txt string) error {
 				labaWant := (asetLiveMap["aset_bersih"].(float64) - asetPrevMap["aset_bersih"].(float64)) + asetLiveApp["prive_bulan_ini"].(float64)

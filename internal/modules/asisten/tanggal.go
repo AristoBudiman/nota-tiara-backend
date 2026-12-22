@@ -568,10 +568,8 @@ func NormalizeActionDatesWithContext(aksiDef AksiDef, rawParams map[string]inter
 				applied = true
 			}
 			if strings.Contains(schema, `"date"`) {
+				// start_date di sini adalah tanggal mulai prive: tidak boleh diisi dari tanggal analisis (Perbaikan 8)
 				params["date"] = lastDay
-				if strings.Contains(schema, `"start_date"`) {
-					params["start_date"] = firstDay
-				}
 				applied = true
 			}
 			if !applied && strings.Contains(schema, `"tanggal"`) {

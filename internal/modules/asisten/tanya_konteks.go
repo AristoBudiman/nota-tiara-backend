@@ -28,6 +28,7 @@ type ReadHistoryEntry struct {
 	Plan           *TanyaDataPlan         `json:"plan,omitempty"`
 	PeriodeLabel   string                 `json:"periode_label,omitempty"`
 	RingkasanJawab string                 `json:"ringkasan_jawab"`
+	Kueri          *KueriBaca             `json:"kueri,omitempty"` // pertanyaan lengkap untuk lanjutan
 }
 
 // ReadHistoryPayload disimpan di tabel asisten_pending dengan status="riwayat_baca".

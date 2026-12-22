@@ -63,6 +63,7 @@ type TanyaDataPlan struct {
 	ResepNama     string               `json:"resep_nama,omitempty"`
 	Topik         string               `json:"topik,omitempty"`
 	IsKenapa      bool                 `json:"is_kenapa,omitempty"`
+	PriveMulai    string               `json:"prive_mulai,omitempty"` // hanya diisi gerbang baca dari ucapan/tombol pengguna
 }
 
 // ParseTanyaDataPlan mengonversi params map dari GeminiIntentResult menjadi TanyaDataPlan.
@@ -289,7 +290,13 @@ func MergeFollowUpTanyaPlan(plan *TanyaDataPlan, prev *ReadHistoryEntry, userTex
 		u := *base.Urutan
 		plan.Urutan = &u
 	}
-	if plan.Topik == "" && base.Topik != "" {
+	if plan.Batas == 0 && sameStringSlice(plan.Sumber, base.Sumber) {
+		plan.Batas = base.Batas
+	}
+	if base.SertakanBatal && sameStringSlice(plan.Sumber, base.Sumber) {
+		plan.SertakanBatal = true
+	}
+	if plan.Topik == "" && base.Topik != "" && sameStringSlice(plan.Sumber, base.Sumber) {
 		plan.Topik = base.Topik
 	}
 	// Gabungkan saringan: saringan baru menimpa saringan lama pada field yang sama, lainnya dipertahankan
@@ -311,7 +318,26 @@ func MergeFollowUpTanyaPlan(plan *TanyaDataPlan, prev *ReadHistoryEntry, userTex
 	return plan
 }
 
+// prevReadActionToBasePlan mengubah aksi baca lama menjadi rencana dasar tanpa menghilangkan syaratnya.
+// Nama toko/barang dibawa terpisah oleh gerbang baca (slot nama).
 func prevReadActionToBasePlan(prev *ReadHistoryEntry) *TanyaDataPlan {
+	p := basePlanAksiBaca(prev)
+	if p == nil {
+		return nil
+	}
+	src, _ := GetCatalogSource(p.Sumber[0])
+	if v, ada := getParamBool(prev.Params, "is_lunas", "lunas"); ada && src.HasField("is_lunas") {
+		p.Saringan = append(p.Saringan, TanyaFilter{Field: "is_lunas", Op: "=", Nilai: v})
+	}
+	for _, k := range []string{"status", "jenis", "kategori"} {
+		if v := getParamString(prev.Params, k); v != "" && src.HasField(k) {
+			p.Saringan = append(p.Saringan, TanyaFilter{Field: k, Op: "=", Nilai: v})
+		}
+	}
+	return p
+}
+
+func basePlanAksiBaca(prev *ReadHistoryEntry) *TanyaDataPlan {
 	if prev == nil {
 		return nil
 	}
@@ -323,6 +349,8 @@ func prevReadActionToBasePlan(prev *ReadHistoryEntry) *TanyaDataPlan {
 			Start:  getParamString(prev.Params, "start", "start_date"),
 			End:    getParamString(prev.Params, "end", "end_date"),
 		}
+	case "baca_rangkuman_per_toko":
+		return &TanyaDataPlan{Mode: "agregasi", Sumber: []string{"nota_detail"}, Kelompok: []string{"nama_barang"}}
 	case "baca_notas":
 		return &TanyaDataPlan{
 			Mode:   "daftar",
@@ -379,9 +407,7 @@ type PlanValidationResult struct {
 	OK               bool
 	DeniedPermission bool
 	DeniedCatalog    bool
-	Ambiguous        bool
-	AmbiguousMsg     string
-	AmbiguousBtns    []TombolPilihan
+	PerluPeriode     bool // periode belum diketahui: tanya, jangan menebak
 	ErrorMsg         string
 	SkippedSources   []string // untuk mode kondisi_ringkas jika sebagian sumber di luar izin
 }
@@ -420,7 +446,7 @@ var allowedTren = map[string]bool{
 }
 
 // ValidateAndPrepareTanyaPlan memvalidasi ketat katalog, batas sumber (maks 5), izin akun,
-// field yang diizinkan, periode, serta ambiguitas nama entitas master.
+// field yang diizinkan, dan periode. Nama entitas sudah dipastikan gerbang baca (kueri_baca.go).
 func ValidateAndPrepareTanyaPlan(plan *TanyaDataPlan, uc UserContext, ref ReferenceData, userText string, nowWIB time.Time) PlanValidationResult {
 	if plan == nil {
 		return PlanValidationResult{DeniedCatalog: true, ErrorMsg: "Rencana pertanyaan data kosong."}
@@ -649,20 +675,16 @@ func ValidateAndPrepareTanyaPlan(plan *TanyaDataPlan, uc UserContext, ref Refere
 		}
 	}
 
-	// Default periode untuk sumber yang butuh periode (rangkuman, produksi, kondisi_ringkas) bila kosong
-	needsDateDefault := plan.Mode == "kondisi_ringkas" || plan.Mode == "banding_sumber" || plan.Mode == "tanpa_transaksi"
-	for _, s := range plan.Sumber {
-		if s == "rangkuman" || s == "rangkuman_toko" || s == "rangkuman_barang" || s == "rangkuman_pesanan" || s == "produksi_masak" || s == "produksi_matang" || s == "barang_rusak" {
-			needsDateDefault = true
-			break
+	// Sumber yang route-nya wajib berperiode tidak pernah diisi diam-diam.
+	if plan.Start == "" && plan.End == "" {
+		wajib := plan.Mode == "kondisi_ringkas"
+		for _, s := range plan.Sumber {
+			if boleh, ada := sumberBerperiode[s]; ada && !boleh {
+				wajib = true
+			}
 		}
-	}
-	if plan.Start == "" && plan.End == "" && needsDateDefault {
-		if strings.Contains(strings.ToLower(userText), "minggu ini") || strings.Contains(strings.ToLower(userText), "pekan ini") {
-			plan.Start, plan.End = currentWeekRangeWIB(nowWIB)
-		} else {
-			plan.Start = formatYMD(nowWIB.Year(), int(nowWIB.Month()), 1)
-			plan.End = formatYMD(nowWIB.Year(), int(nowWIB.Month()), nowWIB.Day())
+		if wajib {
+			return PlanValidationResult{PerluPeriode: true, ErrorMsg: "Untuk periode kapan?"}
 		}
 	}
 	if plan.Start != "" && plan.End == "" {
@@ -676,65 +698,6 @@ func ValidateAndPrepareTanyaPlan(plan *TanyaDataPlan, uc UserContext, ref Refere
 			plan.Date = plan.End
 		} else {
 			plan.Date = formatYMD(nowWIB.Year(), int(nowWIB.Month()), nowWIB.Day())
-		}
-	}
-
-	// Cek ambiguitas nama entitas master (toko, barang, bahan, resep) di saringan agar tidak menebak
-	for i := range plan.Saringan {
-		f := &plan.Saringan[i]
-		valStr, ok := f.Nilai.(string)
-		if !ok || strings.TrimSpace(valStr) == "" {
-			continue
-		}
-		if f.Op != "=" && f.Op != "mengandung" {
-			continue
-		}
-		switch f.Field {
-		case "nama_toko":
-			hit, amb := matchTokoFromRef(valStr, ref)
-			if hit != nil {
-				f.Nilai = hit.NamaToko
-			} else if len(amb) > 1 {
-				btns := make([]TombolPilihan, 0, len(amb))
-				for _, t := range amb {
-					btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "yang " + t.NamaToko + " saja"})
-				}
-				return PlanValidationResult{
-					Ambiguous:     true,
-					AmbiguousMsg:  fmt.Sprintf("Nama toko '%s' cocok dengan beberapa toko. Maksud Anda yang mana?", valStr),
-					AmbiguousBtns: btns,
-				}
-			}
-		case "nama_barang":
-			hit, amb := matchBarangFromRef(valStr, ref)
-			if hit != nil {
-				f.Nilai = hit.NamaBarang
-			} else if len(amb) > 1 {
-				btns := make([]TombolPilihan, 0, len(amb))
-				for _, br := range amb {
-					btns = append(btns, TombolPilihan{Label: br.NamaBarang, Nilai: "yang " + br.NamaBarang + " saja"})
-				}
-				return PlanValidationResult{
-					Ambiguous:     true,
-					AmbiguousMsg:  fmt.Sprintf("Nama barang '%s' cocok dengan beberapa barang. Maksud Anda yang mana?", valStr),
-					AmbiguousBtns: btns,
-				}
-			}
-		case "nama_bahan", "nama_bahan_asal", "nama_bahan_hasil":
-			hit, amb := matchBahanFromRef(valStr, ref)
-			if hit != nil {
-				f.Nilai = hit.NamaBahan
-			} else if len(amb) > 1 {
-				btns := make([]TombolPilihan, 0, len(amb))
-				for _, bh := range amb {
-					btns = append(btns, TombolPilihan{Label: bh.NamaBahan, Nilai: "yang " + bh.NamaBahan + " saja"})
-				}
-				return PlanValidationResult{
-					Ambiguous:     true,
-					AmbiguousMsg:  fmt.Sprintf("Nama bahan '%s' cocok dengan beberapa bahan. Maksud Anda yang mana?", valStr),
-					AmbiguousBtns: btns,
-				}
-			}
 		}
 	}
 

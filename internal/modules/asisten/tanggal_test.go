@@ -70,8 +70,8 @@ func TestTanggalNormalisasiTabel(t *testing.T) {
 			aksi:           "baca_aset_live",
 			userText:       "berapa ekuitas bulan november",
 			rawParamsDes26: map[string]interface{}{"date": "2025-11-30"},
-			wantDes26:      map[string]string{"start_date": "2026-11-01", "date": "2026-11-30"},
-			wantJan27:      map[string]string{"start_date": "2026-11-01", "date": "2026-11-30"},
+			wantDes26:      map[string]string{"start_date": "", "date": "2026-11-30"},
+			wantJan27:      map[string]string{"start_date": "", "date": "2026-11-30"},
 		},
 		{
 			name:           "nota_rangkuman_baca_bulan_desember_berjalan_vs_lampau",
@@ -285,8 +285,8 @@ func TestTanggalNormalisasiTabel(t *testing.T) {
 			aksi:           "baca_aset_live",
 			userText:       "berapa ekuitas bulan november 2025",
 			rawParamsDes26: map[string]interface{}{"date": "2025-11-30"},
-			wantDes26:      map[string]string{"start_date": "2025-11-01", "date": "2025-11-30"},
-			wantJan27:      map[string]string{"start_date": "2025-11-01", "date": "2025-11-30"},
+			wantDes26:      map[string]string{"start_date": "", "date": "2025-11-30"},
+			wantJan27:      map[string]string{"start_date": "", "date": "2025-11-30"},
 		},
 		{
 			name:           "nota_tulis_tahun_eksplisit_2025",
@@ -303,8 +303,8 @@ func TestTanggalNormalisasiTabel(t *testing.T) {
 			aksi:           "baca_aset_live",
 			userText:       "berapa ekuitas bulan november tahun lalu",
 			rawParamsDes26: map[string]interface{}{"date": "2026-11-30"},
-			wantDes26:      map[string]string{"start_date": "2025-11-01", "date": "2025-11-30"},
-			wantJan27:      map[string]string{"start_date": "2026-11-01", "date": "2026-11-30"},
+			wantDes26:      map[string]string{"start_date": "", "date": "2025-11-30"},
+			wantJan27:      map[string]string{"start_date": "", "date": "2026-11-30"},
 		},
 		{
 			name:           "kas_tulis_10_november_taun_wingi",
@@ -807,7 +807,7 @@ func TestJawabanBacaPeriodeEkuitasDanKosong(t *testing.T) {
 		params map[string]interface{}
 	}{
 		{"baca_notas", "nota bulan november", map[string]interface{}{"start_date": "2025-11-01", "end_date": "2025-11-30"}},
-		{"baca_catatan_besar", "catatan besar 15 november", map[string]interface{}{"tanggal": "2025-11-15"}},
+		{"baca_catatan_besar", "catatan besar harian 15 november", map[string]interface{}{"tanggal": "2025-11-15"}},
 		{"baca_rangkuman", "rangkuman bulan november", map[string]interface{}{"start": "2025-11-01", "end": "2025-11-30"}},
 		{"baca_rangkuman_per_toko", "rangkuman Toko A bulan november", map[string]interface{}{"toko": "Toko A", "start": "2025-11-01", "end": "2025-11-30"}},
 		{"baca_pesanan_catatan", "catatan pesanan 15 november", map[string]interface{}{"tanggal": "2025-11-15"}},

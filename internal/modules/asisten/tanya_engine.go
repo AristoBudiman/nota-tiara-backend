@@ -3,6 +3,7 @@ package asisten
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"math"
 	"net/http"
@@ -117,6 +118,11 @@ func buildPeriodeLabelForPlan(plan *TanyaDataPlan, nowWIB time.Time) string {
 	if plan.Date != "" && (containsStr(plan.Sumber, "aset") || containsStr(plan.Sumber, "aset_rincian")) {
 		return "per " + FormatTanggalIndo(plan.Date)
 	}
+	for _, s := range plan.Sumber {
+		if _, ada := sumberBerperiode[s]; ada {
+			return "semua tanggal"
+		}
+	}
 	todayStr := formatYMD(nowWIB.Year(), int(nowWIB.Month()), nowWIB.Day())
 	return "per " + FormatTanggalIndo(todayStr)
 }
@@ -133,6 +139,16 @@ func containsStr(list []string, target string) bool {
 // =============================================================================
 // PENGAMBILAN DATA PER SUMBER (HANYA LEWAT ROUTE GET ASLI + JWT PENGGUNA)
 // =============================================================================
+
+var errPerluPeriode = errors.New("periode belum disebutkan")
+
+// awalSumber: untuk sumber aset, awal berarti TANGGAL MULAI PRIVE (dari pengguna), bukan awal periode.
+func awalSumber(plan *TanyaDataPlan, sumber string) string {
+	if sumber == "aset" {
+		return plan.PriveMulai
+	}
+	return plan.Start
+}
 
 func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, end, refDate string, sertakanBatal bool) (*fetchedSource, int, error) {
 	if refDate == "" {
@@ -858,11 +874,8 @@ func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, 
 		return &fetchedSource{Rows: rows}, 200, nil
 
 	case "rangkuman", "rangkuman_toko", "rangkuman_barang":
-		if start == "" {
-			start = StartOfMonthWIB()
-		}
-		if end == "" {
-			end = TodayWIB()
+		if start == "" || end == "" {
+			return nil, 400, errPerluPeriode
 		}
 		path := fmt.Sprintf("/api/rangkuman?start=%s&end=%s", url.QueryEscape(start), url.QueryEscape(end))
 		resp, err := callReadOnlyGET(ctx, path, uc.Token)
@@ -941,11 +954,8 @@ func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, 
 		return &fetchedSource{Rows: rows}, 200, nil
 
 	case "rangkuman_pesanan":
-		if start == "" {
-			start = StartOfMonthWIB()
-		}
-		if end == "" {
-			end = TodayWIB()
+		if start == "" || end == "" {
+			return nil, 400, errPerluPeriode
 		}
 		path := fmt.Sprintf("/api/pesanan/rangkuman-bulanan?start=%s&end=%s", url.QueryEscape(start), url.QueryEscape(end))
 		resp, err := callReadOnlyGET(ctx, path, uc.Token)
@@ -1023,11 +1033,8 @@ func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, 
 			} `json:"bulan_lalu"`
 		}
 		_ = json.Unmarshal(resp.Body, &data)
-		pertumbuhan := data.Live.AsetBersih - data.BulanLalu.AsetBersih
-		labaRiil := pertumbuhan + data.PriveBulanIni
-		rows := []dataRow{{
+		row := dataRow{
 			"tanggal_analisis": normalizeDateOnly(data.TanggalAnalisis),
-			"awal_prive":       normalizeDateOnly(data.AwalPrive),
 			"total_kas":        data.Live.TotalKas,
 			"total_piutang":    data.Live.TotalPiutang,
 			"piutang_reguler":  data.Live.PiutangReguler,
@@ -1035,11 +1042,17 @@ func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, 
 			"total_persediaan": data.Live.TotalPersediaan,
 			"total_hutang":     data.Live.TotalHutang,
 			"aset_bersih":      data.Live.AsetBersih,
-			"prive_bulan_ini":  data.PriveBulanIni,
-			"aset_bulan_lalu":  data.BulanLalu.AsetBersih,
-			"pertumbuhan_aset": pertumbuhan,
-			"laba_rugi_riil":   labaRiil,
-		}}
+		}
+		// Prive, pertumbuhan, dan laba riil hanya bila tanggal mulainya dari pengguna.
+		if startPrive != "" {
+			pertumbuhan := data.Live.AsetBersih - data.BulanLalu.AsetBersih
+			row["awal_prive"] = normalizeDateOnly(data.AwalPrive)
+			row["prive_bulan_ini"] = data.PriveBulanIni
+			row["aset_bulan_lalu"] = data.BulanLalu.AsetBersih
+			row["pertumbuhan_aset"] = pertumbuhan
+			row["laba_rugi_riil"] = pertumbuhan + data.PriveBulanIni
+		}
+		rows := []dataRow{row}
 		note := ""
 		if normalizeDateOnly(targetDate) < TodayWIB() {
 			note = "Nilai persediaan pada analisis aset live dihitung dari stok bahan sekarang."
@@ -1172,11 +1185,8 @@ func fetchCatalogSource(ctx context.Context, uc UserContext, sourceName, start, 
 }
 
 func fetchPerDayInventorySource(ctx context.Context, uc UserContext, sourceName, start, end string) (*fetchedSource, int, error) {
-	if start == "" {
-		start = TodayWIB()
-	}
-	if end == "" {
-		end = start
+	if start == "" || end == "" {
+		return nil, 400, errPerluPeriode
 	}
 	sT, err1 := time.Parse("2006-01-02", normalizeDateOnly(start))
 	eT, err2 := time.Parse("2006-01-02", normalizeDateOnly(end))
@@ -1505,7 +1515,7 @@ func executeModeStokBatch(ctx context.Context, uc UserContext, plan *TanyaDataPl
 		q := strings.ToLower(strings.TrimSpace(plan.ResepNama))
 		var filtered []dataRow
 		for _, r := range rows {
-			if strings.Contains(strings.ToLower(rowString(r, "nama_resep")), q) {
+			if strings.ToLower(strings.TrimSpace(rowString(r, "nama_resep"))) == q {
 				filtered = append(filtered, r)
 			}
 		}
@@ -1609,7 +1619,7 @@ func executeModeTanpaTransaksi(ctx context.Context, uc UserContext, plan *TanyaD
 		res.Catatan = append(res.Catatan, err1.Error())
 		return res, code1
 	}
-	tData, code2, err2 := fetchCatalogSource(ctx, uc, txSrc, plan.Start, plan.End, plan.Date, hasExplicitBatalFilter(plan))
+	tData, code2, err2 := fetchCatalogSource(ctx, uc, txSrc, awalSumber(plan, txSrc), plan.End, plan.Date, hasExplicitBatalFilter(plan))
 	if err2 != nil {
 		res.Kosong = true
 		res.Catatan = append(res.Catatan, err2.Error())
@@ -1701,13 +1711,13 @@ func executeModeBandingSumber(ctx context.Context, uc UserContext, plan *TanyaDa
 		return executeModeAgregasi(ctx, uc, plan, res)
 	}
 	s1Name, s2Name := plan.Sumber[0], plan.Sumber[1]
-	d1, code1, err1 := fetchCatalogSource(ctx, uc, s1Name, plan.Start, plan.End, plan.Date, hasExplicitBatalFilter(plan))
+	d1, code1, err1 := fetchCatalogSource(ctx, uc, s1Name, awalSumber(plan, s1Name), plan.End, plan.Date, hasExplicitBatalFilter(plan))
 	if err1 != nil {
 		res.Kosong = true
 		res.Catatan = append(res.Catatan, err1.Error())
 		return res, code1
 	}
-	d2, code2, err2 := fetchCatalogSource(ctx, uc, s2Name, plan.Start, plan.End, plan.Date, hasExplicitBatalFilter(plan))
+	d2, code2, err2 := fetchCatalogSource(ctx, uc, s2Name, awalSumber(plan, s2Name), plan.End, plan.Date, hasExplicitBatalFilter(plan))
 	if err2 != nil {
 		res.Kosong = true
 		res.Catatan = append(res.Catatan, err2.Error())
@@ -2073,7 +2083,7 @@ func executeModeKondisiRingkas(ctx context.Context, uc UserContext, plan *TanyaD
 
 	// 3. Aset (Piutang, Hutang, Persediaan, Ekuitas)
 	if containsStr(plan.Sumber, "aset") {
-		if fs, code, err := fetchCatalogSource(ctx, uc, "aset", start, end, end, false); err == nil && code == 200 && len(fs.Rows) > 0 {
+		if fs, code, err := fetchCatalogSource(ctx, uc, "aset", "", end, end, false); err == nil && code == 200 && len(fs.Rows) > 0 {
 			hasAny = true
 			a := fs.Rows[0]
 			piutang := rowFloat(a, "total_piutang")
@@ -2221,7 +2231,7 @@ func addComparisonKV(res *TanyaResult, label string, curVal, prevVal float64, je
 
 func executeModeDaftar(ctx context.Context, uc UserContext, plan *TanyaDataPlan, res *TanyaResult) (*TanyaResult, int) {
 	srcName := plan.Sumber[0]
-	fs, code, err := fetchCatalogSource(ctx, uc, srcName, plan.Start, plan.End, plan.Date, hasExplicitBatalFilter(plan))
+	fs, code, err := fetchCatalogSource(ctx, uc, srcName, awalSumber(plan, srcName), plan.End, plan.Date, hasExplicitBatalFilter(plan))
 	if err != nil {
 		res.Kosong = true
 		res.Catatan = append(res.Catatan, err.Error())
@@ -2585,7 +2595,7 @@ func buildDaftarDisplayRow(srcName string, rank int, r dataRow, res *TanyaResult
 
 func executeModeAgregasi(ctx context.Context, uc UserContext, plan *TanyaDataPlan, res *TanyaResult) (*TanyaResult, int) {
 	srcName := plan.Sumber[0]
-	fs, code, err := fetchCatalogSource(ctx, uc, srcName, plan.Start, plan.End, plan.Date, hasExplicitBatalFilter(plan))
+	fs, code, err := fetchCatalogSource(ctx, uc, srcName, awalSumber(plan, srcName), plan.End, plan.Date, hasExplicitBatalFilter(plan))
 	if err != nil {
 		res.Kosong = true
 		res.Catatan = append(res.Catatan, err.Error())
@@ -2627,6 +2637,12 @@ func executeModeAgregasi(ctx context.Context, uc UserContext, plan *TanyaDataPla
 			{"laba_rugi_riil", "Laba Rugi Riil (Pertumbuhan + Prive)"},
 		}
 		for _, f := range fields {
+			if _, ada := a[f.k]; !ada {
+				continue
+			}
+			if f.k == "prive_bulan_ini" {
+				f.lbl = "Prive (" + FormatRentangPenuh(rowString(a, "awal_prive"), rowString(a, "tanggal_analisis")) + ")"
+			}
 			v := rowFloat(a, f.k)
 			res.AddAllowedNumber(v)
 			res.Ringkasan = append(res.Ringkasan, TanyaKV{
