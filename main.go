@@ -524,6 +524,7 @@ func main() {
 	api.Put("/bahan/reorder", RequirePermission("manage_master_bahan"), UpdateUrutanBahan)
 	api.Post("/bahan", RequirePermission("manage_master_bahan"), CreateBahan)
 	api.Put("/bahan/:id", RequirePermission("manage_master_bahan"), UpdateBahan)
+	api.Put("/bahan/:id/satuan-terpilih", RequirePermission("manage_master_bahan"), UpdateSatuanTerpilihBahan)
 	api.Delete("/bahan/:id", RequirePermission("manage_master_bahan"), DeleteBahan)
 	
 	api.Post("/satuan", RequirePermission("manage_master_bahan"), CreateKonversiSatuan)

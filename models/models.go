@@ -253,6 +253,7 @@ type Bahan struct {
 	HargaSaatIni   float64          `gorm:"default:0" json:"harga_saat_ini"` // Update otomatis dari pembelian terakhir
 	BatasMinimum   float64          `gorm:"default:0" json:"batas_minimum"`
 	Urutan         int              `gorm:"default:0" json:"urutan"`
+	SatuanTerpilih string           `gorm:"default:''" json:"satuan_terpilih"`
 	KonversiSatuan []KonversiSatuan `gorm:"foreignKey:BahanID" json:"konversi"`
 }
 

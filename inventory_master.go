@@ -79,8 +79,60 @@ func UpdateBahan(c *fiber.Ctx) error {
 		return c.Status(404).JSON(fiber.Map{"error": "Bahan tidak ditemukan"})
 	}
 
-	DB.Model(&bahan).Updates(input)
+	DB.Model(&bahan).Updates(map[string]interface{}{
+		"nama_bahan":      input.NamaBahan,
+		"satuan":          input.Satuan,
+		"batas_minimum":   input.BatasMinimum,
+		"harga_saat_ini":  input.HargaSaatIni,
+		"satuan_terpilih": input.SatuanTerpilih,
+	})
 	return c.JSON(fiber.Map{"message": "Bahan berhasil diupdate", "data": bahan})
+}
+
+// UpdateSatuanTerpilihBahan godoc
+// @Summary Update Satuan Favorit Bahan
+// @Description Memperbarui satuan tampilan favorit untuk master bahan baku berdasarkan ID.
+// @Tags 05. Master Bahan Baku
+// @Accept json
+// @Produce json
+// @Security BearerAuth
+// @Param id path int true "ID Bahan"
+// @Param payload body map[string]string true "Format JSON dengan key: satuan_terpilih"
+// @Success 200 {object} models.MessageResponse "Satuan favorit berhasil disimpan"
+// @Failure 400 {object} models.ErrorResponse "Satuan tidak terdaftar untuk bahan ini"
+// @Failure 404 {object} models.ErrorResponse "Bahan tidak ditemukan"
+// @Router /api/bahan/{id}/satuan-terpilih [put]
+func UpdateSatuanTerpilihBahan(c *fiber.Ctx) error {
+	id := c.Params("id")
+	var input struct {
+		SatuanTerpilih string `json:"satuan_terpilih"`
+	}
+	if err := c.BodyParser(&input); err != nil {
+		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	var bahan models.Bahan
+	if err := DB.First(&bahan, id).Error; err != nil {
+		return c.Status(404).JSON(fiber.Map{"error": "Bahan tidak ditemukan"})
+	}
+
+	if input.SatuanTerpilih != "" {
+		var count int64
+		if err := DB.Model(&models.KonversiSatuan{}).
+			Where("bahan_id = ? AND nama_satuan = ?", bahan.ID, input.SatuanTerpilih).
+			Count(&count).Error; err != nil {
+			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+		}
+		if count == 0 {
+			return c.Status(400).JSON(fiber.Map{"error": "Satuan tidak terdaftar untuk bahan ini"})
+		}
+	}
+
+	if err := DB.Model(&models.Bahan{}).Where("id = ?", id).Update("satuan_terpilih", input.SatuanTerpilih).Error; err != nil {
+		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
+	}
+
+	return c.JSON(fiber.Map{"message": "Satuan favorit berhasil disimpan"})
 }
 
 // DeleteBahan godoc

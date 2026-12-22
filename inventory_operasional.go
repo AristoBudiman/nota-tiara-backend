@@ -1062,7 +1062,7 @@ func GetSisaLayakJualKemarin(c *fiber.Ctx) error {
 // @Router /api/opname [get]
 func GetOpname(c *fiber.Ctx) error {
 	var opname []models.StockOpname
-	query := DB.Preload("Bahan").Order("id desc")
+	query := DB.Preload("Bahan").Preload("Bahan.KonversiSatuan").Order("id desc")
 
 	startDate := c.Query("start")
 	endDate := c.Query("end")
