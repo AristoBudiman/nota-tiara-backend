@@ -140,12 +140,21 @@ func startTelegramPolling(cfg Config) {
 
 // HandleAsistenInput adalah otak utama asisten yang dipakai bersama oleh kanal web dan Telegram.
 func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioBytes []byte, audioMime string) AsistenResponse {
+	ctx = WithGeminiBudget(ctx, MaxGeminiCallsPerQuestion)
 	now := time.Now()
 	trimmed := strings.TrimSpace(text)
 
 	// Tangani tombol pilihan baca berbasis ID (Perbaikan #8) tanpa round-trip Gemini
 	if len(audioBytes) == 0 && strings.HasPrefix(trimmed, "baca:") {
 		if resp, handled := handleDirectReadCallback(ctx, uc, trimmed); handled {
+			return resp
+		}
+	}
+
+	// Perbaikan 7: Obrolan ramah (sapaan, terima kasih, "kamu bisa apa", "aku bisa tanya apa")
+	// dijawab langsung tanpa menghabiskan Gemini dan tanpa mengganggu sesi/draf/pratinjau aktif.
+	if len(audioBytes) == 0 {
+		if resp, handled := TryHandleObrolanDeterministik(uc, trimmed); handled {
 			return resp
 		}
 	}
@@ -247,6 +256,7 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 
 	allowed := FilterActionsForUser(uc.Role, uc.Permissions)
 	ref := FetchReferenceData(ctx, uc)
+	_, readHistory := GetActiveReadHistory(database.DB, uc.AdminID, uc.Kanal, now)
 
 	contextStr := ""
 	if activeSesi != nil {
@@ -272,14 +282,21 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		})
 		contextStr = fmt.Sprintf("PRATINJAU AKTIF (belum disimpan): %s", string(b))
 	}
-	systemPrompt := BuildSystemPrompt(allowed, ref, contextStr)
+	readHistStr := FormatReadHistoryForPrompt(readHistory)
+	systemPrompt := BuildSystemPromptWithHistory(allowed, ref, contextStr, readHistStr, uc)
 
+	_ = ConsumeGeminiBudget(ctx)
 	intent, err := parser.ParseIntent(ctx, systemPrompt, text, audioBytes, audioMime)
 	if err != nil {
 		if errors.Is(err, ErrFormatAudioDitolak) {
 			msg := "Format rekaman suara tidak didukung oleh server."
 			CatatLogAsisten(uc.AdminID, uc.Kanal, "[audio]", "", "gagal", 415, err.Error())
 			return AsistenResponse{Status: "format_ditolak", Pesan: msg}
+		}
+		if errors.Is(err, ErrGeminiKuotaHabis) {
+			msg := "Asisten sedang sibuk karena kuota atau batas permintaan per menit tercapai. Silakan tunggu sekitar 1 menit lalu coba lagi, atau cek/input lewat aplikasi."
+			CatatLogAsisten(uc.AdminID, uc.Kanal, text, "", "gagal", 429, err.Error())
+			return AsistenResponse{Status: "gagal", Pesan: msg}
 		}
 		CatatLogAsisten(uc.AdminID, uc.Kanal, text, "", "gagal", 0, err.Error())
 		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
@@ -360,10 +377,12 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		}
 	}
 
-	// Perbaikan 5 & 6: Di dalam SESI HARIAN AKTIF (sudah punya tanggal)
+	// Perbaikan 5, 6 & 7: Di dalam SESI HARIAN AKTIF (sudah punya tanggal)
 	if activeSesi != nil && !activeSesi.AwaitingTanggal {
-		// Pertanyaan baca tidak menutup sesi!
-		if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
+		// Pertanyaan baca, obrolan, atau luar cakupan tidak menutup atau mengubah sesi!
+		if intent.Aksi == "obrolan" || intent.Aksi == "luar_cakupan" {
+			// Lanjut ke penanganan obrolan/luar_cakupan di bawah
+		} else if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
 			// Lanjut ke alur baca di bawah tanpa menyentuh sesi aktif
 		} else if intent.Aksi == "batal_draf" {
 			CancelActiveSesi(database.DB, uc.AdminID, uc.Kanal)
@@ -379,13 +398,15 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		}
 	}
 
-	// Perbaikan 6 (Req 2): Saat pratinjau massal aktif, koreksi TIDAK BOLEH menjadi catatan baru
+	// Perbaikan 6 (Req 2) & 7: Saat pratinjau massal aktif, koreksi TIDAK BOLEH menjadi catatan baru
 	// kecuali pengguna jelas menyebut "tambah"/"tambahkan"/"sekalian" (diperiksa di kode Go!).
 	if activeBatchPreview != nil {
-		// Pertanyaan baca tetap dijalankan tanpa menyentuh pratinjau massal
-		if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
+		// Pertanyaan baca / obrolan / luar cakupan tetap dijalankan tanpa menyentuh pratinjau massal
+		if intent.Aksi == "obrolan" || intent.Aksi == "luar_cakupan" {
+			// Lanjut ke bawah tanpa menyentuh pratinjau massal
+		} else if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
 			// Lanjut ke alur baca di bawah
-		} else if intent.Aksi == "batal_draf" && !reNomorHapus.MatchString(CleanCommandTranscript(effectiveText)) {
+		} else if intent.Aksi == "batal_draf" && !reNomorHapus.MatchString(CleanCommandTranscriptWithRef(effectiveText, ref)) {
 			CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
 			msg := "Pratinjau massal dibatalkan. Tidak ada data yang disimpan."
 			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, AksiMassal, "dibatalkan", 0, msg)
@@ -440,6 +461,14 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		return AsistenResponse{Status: "dibatalkan", Aksi: "batal_draf", Transkrip: intent.Transkrip, Pesan: msg}
 	}
 
+	if intent.Aksi == "obrolan" {
+		return HandleObrolanFromGemini(uc, logInput, intent.Pertanyaan, intent.Transkrip)
+	}
+
+	if intent.Aksi == "luar_cakupan" {
+		return HandleLuarCakupan(uc, logInput, intent.Transkrip)
+	}
+
 	if intent.Aksi == "ditolak_kelompok_c" {
 		msg := "Maaf, tindakan tersebut hanya bisa dilakukan langsung melalui aplikasi web Tiara, tidak melalui Asisten."
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, intent.Aksi, "ditolak", 0, msg)
@@ -447,17 +476,19 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	}
 
 	if intent.Aksi == "tidak_diizinkan" {
+		// Pastikan sapaan / pertanyaan bantuan tidak pernah berakhir sebagai "tidak memiliki izin"
+		if resp, handled := TryHandleObrolanDeterministik(uc, effectiveText); handled {
+			resp.Transkrip = intent.Transkrip
+			return resp
+		}
 		msg := "Maaf, akun Anda tidak memiliki izin untuk melakukan tindakan tersebut."
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, intent.Aksi, "ditolak", 0, msg)
 		return AsistenResponse{Status: "ditolak", Aksi: intent.Aksi, Transkrip: intent.Transkrip, Pesan: msg}
 	}
 
 	if intent.Aksi == "tanya_balik" || intent.Aksi == "" {
-		q := strings.TrimSpace(intent.Pertanyaan)
-		if q == "" {
-			q = "Maaf, bisa diperjelas lagi maksudnya?"
-		}
-		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_balik", "tanya_balik", 0, q)
+		q := FormatTanyaBalikDenganContoh(uc, intent.Pertanyaan)
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_balik", "tanya_balik", 0, truncateStr(q, 300))
 		return AsistenResponse{Status: "tanya_balik", Aksi: "tanya_balik", Transkrip: intent.Transkrip, Pesan: q}
 	}
 
@@ -469,7 +500,9 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	}
 
 	// Cek ulang izin secara ketat sebelum memanggil route
-	if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
+	// (Khusus tanya_data: izin dicek ketat per sumber di katalog agar akun tanpa izin khusus tetap bisa tanya bahan/toko/barang,
+	// sementara sumber berizin seperti kas/nota/aset tetap ditolak dengan 403 sebelum memanggil route!)
+	if aksiDef.Nama != "tanya_data" && !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
 		msg := "Maaf, akun Anda tidak memiliki izin untuk menjalankan aksi ini."
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "ditolak", 403, msg)
 		return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
@@ -478,7 +511,7 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	// SATU titik pusat normalisasi tanggal untuk SEMUA aksi baca & tulis,
 	// SEBELUM digabung dengan draf/pratinjau lama dan SEBELUM handler mana pun!
 	var oldCtxForDate map[string]interface{}
-	if intent.Lanjutan {
+	if intent.Lanjutan && aksiDef.Jenis == "tulis" {
 		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
 			oldCtxForDate = activeDraft.Params
 		} else if activePreview != nil && activePreview.Aksi == aksiDef.Nama && activePreview.OriginalParams != nil {
@@ -488,11 +521,25 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	dateNorm := NormalizeActionDatesWithContext(aksiDef, intent.Params, effectiveText, NowWIB(), oldCtxForDate)
 	normParams := dateNorm.Params
 
+	// Perbaikan 7: Mesin pertanyaan data bebas (tanya_data)
+	if aksiDef.Nama == "tanya_data" {
+		return handleTanyaDataAction(ctx, uc, aksiDef, normParams, intent, effectiveText, logInput, ref, readHistory, now)
+	}
+
 	if aksiDef.Jenis == "baca" && aksiDef.HandlerBaca != nil {
 		resp, statusCode := aksiDef.HandlerBaca(ctx, uc, normParams, ref)
 		resp.Transkrip = intent.Transkrip
 		if resp.Aksi == "" {
 			resp.Aksi = aksiDef.Nama
+		}
+		if resp.Status == "dibaca" {
+			AppendReadHistory(database.DB, uc, ReadHistoryEntry{
+				Waktu:          now,
+				Pertanyaan:     effectiveText,
+				Aksi:           aksiDef.Nama,
+				Params:         cloneParams(normParams),
+				RingkasanJawab: resp.Pesan,
+			}, now)
 		}
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, resp.Status, statusCode, truncateStr(resp.Pesan, 300))
 		return resp
@@ -675,4 +722,116 @@ func BuildBantuanText(role string, permissions []string) string {
 	}
 	b.WriteString("\nPerintah Telegram:\n• /id — lihat ID Telegram Anda\n• /bantuan — lihat daftar bantuan\n• /putus — putus hubungan akun")
 	return b.String()
+}
+
+// handleTanyaDataAction menjalankan alur lengkap tanya_data:
+// cegah ramalan/saran keputusan -> parse rencana JSON -> gabung riwayat baca lanjutan ->
+// validasi ketat katalog & izin -> eksekusi GET-only di Go -> rangkai & verifikasi fakta -> simpan riwayat baca.
+func handleTanyaDataAction(
+	ctx context.Context,
+	uc UserContext,
+	aksiDef AksiDef,
+	normParams map[string]interface{},
+	intent *GeminiIntentResult,
+	effectiveText, logInput string,
+	ref ReferenceData,
+	readHistory *ReadHistoryPayload,
+	now time.Time,
+) AsistenResponse {
+	// 1. Tolak ramalan masa depan dan saran keputusan bisnis
+	if IsForecastOrDecisionAdvice(effectiveText) {
+		msg := "Maaf, saya tidak membuat ramalan masa depan atau saran keputusan bisnis. Saya hanya dapat menghitung dan merangkum langsung dari data Tiara yang tercatat (misalnya stok bahan cukup untuk berapa batch menurut resep)."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "dibaca", 200, truncateStr(msg, 300))
+		return AsistenResponse{Status: "dibaca", Aksi: "tanya_data", Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	// 2. Parse rencana JSON
+	plan, err := ParseTanyaDataPlan(normParams)
+	if err != nil {
+		msg := "Maaf, rencana pertanyaan data tidak dapat diproses: " + err.Error()
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "ditolak", 400, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: "tanya_data", Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	// 3. Gabungkan dengan riwayat baca terakhir bila ini pertanyaan lanjutan (tidak pernah menyentuh draf/pratinjau tulis)
+	plan = MergeFollowUpTanyaPlan(plan, LatestReadHistoryEntry(readHistory), effectiveText, intent.Lanjutan)
+
+	// 4. Pastikan field tanggal hasil parsing bersarang (mis. params.periode) juga ternormalisasi lewat fungsi pusat
+	origStart := getParamString(normParams, "start")
+	origEnd := getParamString(normParams, "end")
+	origDate := getParamString(normParams, "date")
+	if (plan.Start != "" && plan.Start != origStart) || (plan.End != "" && plan.End != origEnd) || (plan.Date != "" && plan.Date != origDate) {
+		tmpP := map[string]interface{}{}
+		if plan.Start != "" {
+			tmpP["start"] = plan.Start
+		}
+		if plan.End != "" {
+			tmpP["end"] = plan.End
+		}
+		if plan.Date != "" {
+			tmpP["date"] = plan.Date
+		}
+		dn := NormalizeActionDatesWithContext(aksiDef, tmpP, effectiveText, NowWIB(), nil)
+		plan.Start = getParamString(dn.Params, "start")
+		plan.End = getParamString(dn.Params, "end")
+		plan.Date = getParamString(dn.Params, "date")
+	}
+
+	// 5. Validasi ketat katalog, batas maks 5 sumber, izin per sumber, dan ambiguitas entitas
+	valRes := ValidateAndPrepareTanyaPlan(plan, uc, ref, effectiveText, NowWIB())
+	if valRes.DeniedPermission {
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "ditolak", 403, valRes.ErrorMsg)
+		return AsistenResponse{Status: "ditolak", Aksi: "tanya_data", Transkrip: intent.Transkrip, Pesan: valRes.ErrorMsg}
+	}
+	if valRes.DeniedCatalog {
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "ditolak", 400, valRes.ErrorMsg)
+		return AsistenResponse{Status: "ditolak", Aksi: "tanya_data", Transkrip: intent.Transkrip, Pesan: valRes.ErrorMsg}
+	}
+	if valRes.Ambiguous {
+		// Simpan rencana dasar di riwayat baca agar jawaban pilihan toko/barang/bahan langsung melanjutkannya
+		AppendReadHistory(database.DB, uc, ReadHistoryEntry{
+			Waktu:          now,
+			Pertanyaan:     effectiveText,
+			Aksi:           "tanya_data",
+			Plan:           plan,
+			RingkasanJawab: valRes.AmbiguousMsg,
+		}, now)
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "tanya_balik", 200, valRes.AmbiguousMsg)
+		return AsistenResponse{
+			Status:    "tanya_balik",
+			Aksi:      "tanya_data",
+			Transkrip: intent.Transkrip,
+			Pesan:     valRes.AmbiguousMsg,
+			Tombol:    valRes.AmbiguousBtns,
+		}
+	}
+
+	// 6. Eksekusi perhitungan di kode Go (HANYA lewat route GET yang ada)
+	tanyaRes, statusCode := ExecuteTanyaData(ctx, uc, plan, valRes, ref)
+	if statusCode == 403 {
+		msg := "Maaf, akun Anda tidak memiliki izin untuk mengakses data tersebut."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "ditolak", 403, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: "tanya_data", Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	// 7. Rangkai jawaban (Gemini + verifikasi fakta ketat, fallback template bila tidak cocok / kuota habis)
+	answer, _, _ := RenderTanyaAnswer(ctx, effectiveText, tanyaRes, ref)
+
+	// 8. Simpan ke riwayat baca (status="riwayat_baca", 30 menit, maks 6) tanpa menyentuh sesi/draf/pratinjau tulis
+	AppendReadHistory(database.DB, uc, ReadHistoryEntry{
+		Waktu:          now,
+		Pertanyaan:     effectiveText,
+		Aksi:           "tanya_data",
+		Plan:           plan,
+		PeriodeLabel:   tanyaRes.PeriodeLabel,
+		RingkasanJawab: answer,
+	}, now)
+
+	CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_data", "dibaca", statusCode, truncateStr(answer, 300))
+	return AsistenResponse{
+		Status:    "dibaca",
+		Aksi:      "tanya_data",
+		Transkrip: intent.Transkrip,
+		Pesan:     answer,
+	}
 }

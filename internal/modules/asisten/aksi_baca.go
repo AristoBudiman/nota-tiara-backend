@@ -502,9 +502,9 @@ func handleBacaRangkumanPerToko(ctx context.Context, uc UserContext, params map[
 
 	var rows []struct {
 		NamaBarang string  `json:"nama_barang"`
-		QtyKirim   float64 `json:"qty_kirim"`
-		QtyRetur   float64 `json:"qty_retur"`
-		QtyLaku    float64 `json:"qty_laku"`
+		QtyKirim   float64 `json:"total_kirim"`
+		QtyRetur   float64 `json:"total_retur"`
+		QtyLaku    float64 `json:"total_laku"`
 		Persentase float64 `json:"persentase"`
 	}
 	_ = json.Unmarshal(resp.Body, &rows)

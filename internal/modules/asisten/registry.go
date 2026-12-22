@@ -447,6 +447,21 @@ func initRegistry() {
 		Route:          "GET /api/export/catatan-pesanan",
 		HandlerBaca:    handleExportCatatanPesanan,
 	})
+	registerAksi(AksiDef{
+		Nama:      "tanya_data",
+		Jenis:     "baca",
+		Label:     "Tanya jawab bebas & analisis data Tiara",
+		Deskripsi: "Menjawab pertanyaan bebas, peringkat, agregasi, perbandingan periode, umur piutang/hutang, tren harian/mingguan/bulanan, stok cukup berapa batch, toko belum ada nota, perbandingan produksi vs penjualan, riwayat harga bahan, atau ringkasan kondisi dari katalog data baca Tiara. Gemini HANYA membuat rencana JSON (tanpa menghitung dan tanpa SQL).",
+		ParamSchema: `{"mode": "agregasi|daftar|stok_batch|tanpa_transaksi|kondisi_ringkas|banding_sumber", "sumber": ["maks 5 nama sumber dari katalog"], "start": "YYYY-MM-DD opsional", "end": "YYYY-MM-DD opsional", "date": "YYYY-MM-DD opsional", "banding": {"awal": "YYYY-MM-DD", "akhir": "YYYY-MM-DD"}, "saringan": [{"field": "nama_field", "op": "=|!=|>|>=|<|<=|mengandung|in", "nilai": "nilai"}], "kelompok": ["field"], "tren": "hari|minggu|bulan opsional", "hitungan": [{"fungsi": "count|count_distinct|sum|avg|min|max|pct|avg_per_hari|persentase_retur", "field": "nama_field", "alias": "nama"}], "gabung": {"kunci": "toko|barang|bahan|tanggal", "jenis": "inner|left|full|anti"}, "urutan": {"field": "nama_field_atau_alias", "arah": "desc|asc"}, "batas": 10, "per_kelompok": 0, "resep_nama": "opsional", "topik": "judul singkat"}`,
+		PermissionsAny: []string{
+			"view_riwayat_nota", "manage_nota_jual", "view_catatan_besar", "view_rangkuman_penjualan",
+			"view_dashboard_sales", "manage_nota_pesanan", "view_riwayat_pesanan", "view_rangkuman_pesanan",
+			"manage_kas", "view_analisis_aset", "manage_pembelian", "manage_resep", "manage_komposit",
+			"manage_produksi_masak", "manage_produksi_matang", "manage_barang_rusak", "manage_pecah_barang",
+			"manage_opname", "view_jurnal_dapur", "manage_sampah",
+		},
+		Route: "GET (katalog baca)",
+	})
 
 	// === KELOMPOK B: AKSI TULIS (NOTA REGULER & KAS) ===
 	registerAksi(AksiDef{

@@ -1368,7 +1368,7 @@ func lookupRefNameByID(field string, id uint, ref ReferenceData) string {
 
 // TryQuickMergeDraft menggabungkan jawaban cepat (tombol cepat / pilihan berbasis ID / pilihan item) ke draf aktif.
 func TryQuickMergeDraft(draft *DraftPayload, text string, ref ReferenceData) (map[string]interface{}, bool) {
-	t := CleanCommandTranscript(text)
+	t := CleanCommandTranscriptWithRef(text, ref)
 	l := strings.ToLower(t)
 	if strings.Contains(l, "tanggal lain") {
 		return nil, false

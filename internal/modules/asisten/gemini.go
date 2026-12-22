@@ -20,8 +20,100 @@ const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com/v1beta/m
 
 var (
 	ErrGeminiSibuk        = errors.New("asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi")
+	ErrGeminiKuotaHabis   = errors.New("asisten sedang sibuk karena kuota atau batas permintaan per menit habis, coba lagi sebentar atau cek lewat aplikasi")
 	ErrFormatAudioDitolak = errors.New("format audio tidak didukung oleh server")
 )
+
+// MaxGeminiCallsPerQuestion membatasi panggilan Gemini maksimal 3 kali per pertanyaan pengguna.
+const MaxGeminiCallsPerQuestion = 3
+
+type geminiBudgetKey struct{}
+
+// GeminiCallBudget menghitung dan membatasi jumlah panggilan Gemini per satu permintaan pengguna.
+type GeminiCallBudget struct {
+	mu   sync.Mutex
+	used int
+	max  int
+}
+
+func WithGeminiBudget(ctx context.Context, maxCalls int) context.Context {
+	if maxCalls <= 0 {
+		maxCalls = MaxGeminiCallsPerQuestion
+	}
+	return context.WithValue(ctx, geminiBudgetKey{}, &GeminiCallBudget{max: maxCalls})
+}
+
+func getGeminiBudget(ctx context.Context) *GeminiCallBudget {
+	if ctx == nil {
+		return nil
+	}
+	b, _ := ctx.Value(geminiBudgetKey{}).(*GeminiCallBudget)
+	return b
+}
+
+// ConsumeGeminiBudget mengonsumsi 1 kuota panggilan Gemini; mengembalikan false jika batas 3 panggilan sudah habis.
+func ConsumeGeminiBudget(ctx context.Context) bool {
+	b := getGeminiBudget(ctx)
+	if b == nil {
+		return true
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.used >= b.max {
+		return false
+	}
+	b.used++
+	return true
+}
+
+func GeminiBudgetUsed(ctx context.Context) int {
+	b := getGeminiBudget(ctx)
+	if b == nil {
+		return 0
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.used
+}
+
+// AnswerNarrator merangkai hasil ringkas hitungan Go menjadi kalimat bahasa Indonesia sederhana.
+type AnswerNarrator interface {
+	NarrateAnswer(ctx context.Context, systemPrompt, userMessage string) (string, error)
+}
+
+var overrideAnswerNarrator AnswerNarrator
+var disableAutoNarratorForTest bool
+
+func SetAnswerNarratorForTest(n AnswerNarrator) {
+	overrideAnswerNarrator = n
+}
+
+func SetDisableAutoNarratorForTest(disable bool) {
+	disableAutoNarratorForTest = disable
+}
+
+func getAnswerNarrator() AnswerNarrator {
+	if overrideAnswerNarrator != nil {
+		return overrideAnswerNarrator
+	}
+	if disableAutoNarratorForTest {
+		return nil
+	}
+	// Jika unit test memakai mock IntentParser tanpa overrideAnswerNarrator, jangan memanggil Gemini asli!
+	if overrideIntentParser != nil {
+		if gc, ok := overrideIntentParser.(*GeminiClient); ok {
+			return gc
+		}
+		if lp, ok := overrideIntentParser.(AnswerNarrator); ok {
+			return lp
+		}
+		return nil
+	}
+	if geminiClient != nil {
+		return geminiClient
+	}
+	return nil
+}
 
 type GeminiClient struct {
 	APIKey     string
@@ -153,8 +245,9 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 
 	modes := g.getThinkingSequence()
 	var lastErr error
+	var lastStatus int
 	for _, mode := range modes {
-		rawText, statusCode, rejectedThinking, err := g.callGenerateContent(ctx, systemPrompt, parts, mode)
+		rawText, statusCode, rejectedThinking, err := g.callGenerateContentWithMime(ctx, systemPrompt, parts, mode, "application/json")
 		if err == nil {
 			g.setThinkingMode(mode)
 			parsed, parseErr := parseGeminiIntentJSON(rawText)
@@ -162,7 +255,7 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 				return parsed, nil
 			}
 			log.Printf("⚠️ Asisten Gemini gagal parse JSON (model=%s), mencoba ulang 1x: %v", g.Model, parseErr)
-			if rawText2, _, _, err2 := g.callGenerateContent(ctx, systemPrompt, parts, mode); err2 == nil {
+			if rawText2, _, _, err2 := g.callGenerateContentWithMime(ctx, systemPrompt, parts, mode, "application/json"); err2 == nil {
 				if parsed2, parseErr2 := parseGeminiIntentJSON(rawText2); parseErr2 == nil {
 					return parsed2, nil
 				}
@@ -170,6 +263,7 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 			return nil, ErrGeminiSibuk
 		}
 		lastErr = err
+		lastStatus = statusCode
 		if rejectedThinking {
 			log.Printf("ℹ️ Gemini model %s menolak thinkingLevel=%q, mencoba fallback...", g.Model, mode)
 			continue
@@ -179,19 +273,56 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 			return nil, ErrFormatAudioDitolak
 		}
 		g.logHeliumHintIfNeeded(statusCode, err.Error())
+		if statusCode == http.StatusTooManyRequests || errors.Is(err, ErrGeminiKuotaHabis) {
+			return nil, ErrGeminiKuotaHabis
+		}
 		return nil, ErrGeminiSibuk
 	}
 
 	if lastErr != nil {
-		g.logHeliumHintIfNeeded(0, lastErr.Error())
+		g.logHeliumHintIfNeeded(lastStatus, lastErr.Error())
+	}
+	if lastStatus == http.StatusTooManyRequests {
+		return nil, ErrGeminiKuotaHabis
 	}
 	return nil, ErrGeminiSibuk
 }
 
+// NarrateAnswer meminta Gemini merangkai hasil ringkas hitungan Go menjadi kalimat Indonesia sederhana.
+func (g *GeminiClient) NarrateAnswer(ctx context.Context, systemPrompt, userMessage string) (string, error) {
+	if g.APIKey == "" || g.Model == "" {
+		return "", ErrGeminiSibuk
+	}
+	parts := []geminiPart{{Text: userMessage}}
+	modes := g.getThinkingSequence()
+	for _, mode := range modes {
+		rawText, statusCode, rejectedThinking, err := g.callGenerateContentWithMime(ctx, systemPrompt, parts, mode, "text/plain")
+		if err == nil {
+			g.setThinkingMode(mode)
+			return strings.TrimSpace(rawText), nil
+		}
+		if rejectedThinking {
+			continue
+		}
+		g.logHeliumHintIfNeeded(statusCode, err.Error())
+		if statusCode == http.StatusTooManyRequests {
+			return "", ErrGeminiKuotaHabis
+		}
+		return "", ErrGeminiSibuk
+	}
+	return "", ErrGeminiSibuk
+}
+
 func (g *GeminiClient) callGenerateContent(ctx context.Context, systemPrompt string, parts []geminiPart, thinkingMode string) (string, int, bool, error) {
+	return g.callGenerateContentWithMime(ctx, systemPrompt, parts, thinkingMode, "application/json")
+}
+
+func (g *GeminiClient) callGenerateContentWithMime(ctx context.Context, systemPrompt string, parts []geminiPart, thinkingMode, responseMime string) (string, int, bool, error) {
 	genCfg := map[string]interface{}{
-		"temperature":      0.1,
-		"responseMimeType": "application/json",
+		"temperature": 0.1,
+	}
+	if responseMime != "" {
+		genCfg["responseMimeType"] = responseMime
 	}
 	if thinkingMode != "none" && thinkingMode != "" {
 		genCfg["thinkingConfig"] = map[string]interface{}{
@@ -218,6 +349,9 @@ func (g *GeminiClient) callGenerateContent(ctx context.Context, systemPrompt str
 
 	for attempt := 0; attempt < 2; attempt++ {
 		if attempt > 0 {
+			if !ConsumeGeminiBudget(ctx) {
+				return "", http.StatusTooManyRequests, false, ErrGeminiKuotaHabis
+			}
 			select {
 			case <-ctx.Done():
 				return "", 0, false, ctx.Err()
@@ -334,6 +468,9 @@ func parseGeminiIntentJSON(raw string) (*GeminiIntentResult, error) {
 		res.Params = map[string]interface{}{}
 	}
 	res.Aksi = strings.TrimSpace(res.Aksi)
+	if res.Aksi == "" && len(res.DaftarAksi) == 0 && strings.TrimSpace(res.Pertanyaan) == "" {
+		return nil, errors.New("gemini mengembalikan intent kosong")
+	}
 	for i := range res.DaftarAksi {
 		res.DaftarAksi[i].Aksi = strings.TrimSpace(res.DaftarAksi[i].Aksi)
 		if res.DaftarAksi[i].Params == nil {

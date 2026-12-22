@@ -436,6 +436,13 @@ func handleSesiControlCommand(ctx context.Context, uc UserContext, rawInput stri
 
 	// 1. Perintah "mulai input ..." (termasuk "mulai input tanggal X, <catatan>")
 	if m := reMulaiSesi.FindStringSubmatch(cleaned); len(m) >= 2 {
+		// Re-clean dengan daftar master toko/barang/bahan agar nama bernomor (mis. "Toko Satu Hati", "Roti Tiga Rasa")
+		// pada catatan trailing tidak diubah menjadi digit.
+		if uc.Token != "" {
+			if mRef := reMulaiSesi.FindStringSubmatch(CleanCommandTranscriptWithRef(rawInput, FetchReferenceData(ctx, uc))); len(mRef) >= 2 {
+				m = mRef
+			}
+		}
 		rest := strings.TrimSpace(m[1])
 		// Batalkan draf/pratinjau lama agar tidak tercampur
 		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
@@ -2004,7 +2011,7 @@ func TryHandleBatchDraftReply(ctx context.Context, uc UserContext, draft *BatchD
 		return AsistenResponse{}, false
 	}
 	nowWIB := NowWIB()
-	trimmed := CleanCommandTranscript(rawInput)
+	trimmed := CleanCommandTranscriptWithRef(rawInput, ref)
 	if trimmed == "" {
 		return AsistenResponse{}, false
 	}
@@ -2141,7 +2148,7 @@ func TryHandleBatchPreviewCorrection(ctx context.Context, uc UserContext, bp *Ba
 	if bp == nil {
 		return AsistenResponse{}, false
 	}
-	trimmed := CleanCommandTranscript(rawInput)
+	trimmed := CleanCommandTranscriptWithRef(rawInput, ref)
 	if trimmed == "" {
 		return AsistenResponse{}, false
 	}
@@ -2647,7 +2654,7 @@ func detectIntraBatchDuplicateWarnings(aksi string, params map[string]interface{
 // - Selain itu, bila cocok 1 item di pratinjau aktif (berdasarkan toko/nota/keterangan/bahan/pemesan/resep), UBAH item itu di tempat.
 // - Bila cocok >1 item atau tidak jelas (0 cocok), TANYAKAN ke pengguna tanpa menambahkan catatan baru atau menghapus seluruh daftar!
 func handleBatchPreviewGeminiResult(ctx context.Context, uc UserContext, bp *BatchPreviewPayload, intent *GeminiIntentResult, effectiveText, logInput string, ref ReferenceData) AsistenResponse {
-	cleaned := CleanCommandTranscript(effectiveText)
+	cleaned := CleanCommandTranscriptWithRef(effectiveText, ref)
 
 	// Guard: "nomor 4 hapus" tidak boleh pernah membatalkan seluruh daftar walau Gemini mengembalikan batal_draf!
 	if reNomorHapus.MatchString(cleaned) {
