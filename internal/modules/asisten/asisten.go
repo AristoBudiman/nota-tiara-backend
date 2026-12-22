@@ -134,12 +134,74 @@ func startTelegramPolling(cfg Config) {
 	}()
 }
 
-// Stub sementara Tahap 1 — akan diimplementasikan lengkap pada Tahap 2, 3, dan 4.
+// HandleAsistenInput adalah otak utama asisten yang dipakai bersama oleh kanal web dan Telegram.
 func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioBytes []byte, audioMime string) AsistenResponse {
-	return AsistenResponse{
-		Status: "dibaca",
-		Pesan:  "Fondasi Asisten Tiara aktif. Fitur aksi akan tersedia setelah tahap berikutnya.",
+	if geminiClient == nil {
+		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
 	}
+
+	allowed := FilterActionsForUser(uc.Role, uc.Permissions)
+	ref := FetchReferenceData(ctx, uc)
+	systemPrompt := BuildSystemPrompt(allowed, ref, "")
+
+	intent, err := geminiClient.ParseIntent(ctx, systemPrompt, text, audioBytes, audioMime)
+	if err != nil {
+		CatatLogAsisten(uc.AdminID, uc.Kanal, text, "", "gagal", 0, err.Error())
+		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
+	}
+
+	logInput := text
+	if logInput == "" && intent.Transkrip != "" {
+		logInput = intent.Transkrip
+	}
+
+	if intent.Aksi == "ditolak_kelompok_c" {
+		msg := "Maaf, tindakan tersebut hanya bisa dilakukan langsung melalui aplikasi web Tiara, tidak melalui Asisten."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, intent.Aksi, "ditolak", 0, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: intent.Aksi, Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	if intent.Aksi == "tidak_diizinkan" {
+		msg := "Maaf, akun Anda tidak memiliki izin untuk melakukan tindakan tersebut."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, intent.Aksi, "ditolak", 0, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: intent.Aksi, Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	if intent.Aksi == "tanya_balik" || intent.Aksi == "" {
+		q := strings.TrimSpace(intent.Pertanyaan)
+		if q == "" {
+			q = "Maaf, bisa diperjelas lagi maksudnya?"
+		}
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "tanya_balik", "tanya_balik", 0, q)
+		return AsistenResponse{Status: "tanya_balik", Aksi: "tanya_balik", Transkrip: intent.Transkrip, Pesan: q}
+	}
+
+	aksiDef, exists := GetAction(intent.Aksi)
+	if !exists {
+		msg := "Maaf, tindakan tersebut tidak tersedia di Asisten. Silakan gunakan aplikasi web Tiara."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, intent.Aksi, "ditolak", 0, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: intent.Aksi, Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	// Cek ulang izin secara ketat sebelum memanggil route
+	if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
+		msg := "Maaf, akun Anda tidak memiliki izin untuk menjalankan aksi ini."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "ditolak", 403, msg)
+		return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
+	}
+
+	if aksiDef.Jenis == "baca" && aksiDef.HandlerBaca != nil {
+		resp, statusCode := aksiDef.HandlerBaca(ctx, uc, intent.Params, ref)
+		resp.Transkrip = intent.Transkrip
+		if resp.Aksi == "" {
+			resp.Aksi = aksiDef.Nama
+		}
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, resp.Status, statusCode, truncateStr(resp.Pesan, 300))
+		return resp
+	}
+
+	msg := "Aksi tulis akan diaktifkan pada tahap berikutnya."
+	return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
 }
 
 func HandleKonfirmasi(ctx context.Context, uc UserContext, pendingID string, aksi string) AsistenResponse {
@@ -150,11 +212,16 @@ func HandleKonfirmasi(ctx context.Context, uc UserContext, pendingID string, aks
 }
 
 func BuildBantuanText(role string, permissions []string) string {
+	allowed := FilterActionsForUser(role, permissions)
 	var b strings.Builder
-	b.WriteString("Asisten Tiara siap membantu sesuai hak akses akun Anda")
+	b.WriteString("Asisten Tiara siap membantu sesuai hak akses Anda")
 	if role != "" {
 		b.WriteString(" (" + role + ")")
 	}
-	b.WriteString(".\n\nPerintah Telegram:\n• /id — lihat ID Telegram Anda\n• /bantuan — lihat daftar bantuan\n• /putus — putus hubungan akun")
+	b.WriteString(":\n\nYang bisa ditanyakan / dilakukan:\n")
+	for _, a := range allowed {
+		b.WriteString("• " + a.Label + "\n")
+	}
+	b.WriteString("\nPerintah Telegram:\n• /id — lihat ID Telegram Anda\n• /bantuan — lihat daftar bantuan\n• /putus — putus hubungan akun")
 	return b.String()
 }

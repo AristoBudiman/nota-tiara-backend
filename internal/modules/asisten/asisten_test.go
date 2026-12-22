@@ -406,3 +406,102 @@ func (m *mockTelegramSender) SendDocument(_ context.Context, _ int64, filename s
 }
 func (m *mockTelegramSender) GetFile(_ context.Context, _ string) (string, error)   { return "", nil }
 func (m *mockTelegramSender) DownloadFile(_ context.Context, _ string) ([]byte, error) { return nil, nil }
+
+func TestRegistryTidakMemuatKelompokC(t *testing.T) {
+	all := AllActions()
+	if len(all) == 0 {
+		t.Fatal("registry tidak boleh kosong")
+	}
+	for _, a := range all {
+		upperRoute := strings.ToUpper(a.Route)
+		for _, forbidden := range ForbiddenKelompokCRoutes {
+			if strings.Contains(upperRoute, strings.ToUpper(forbidden)) {
+				t.Fatalf("aksi %s memuat route Kelompok C terlarang: %s (cocok %s)", a.Nama, a.Route, forbidden)
+			}
+		}
+		lowerName := strings.ToLower(a.Nama)
+		for _, bad := range []string{"tutup_buku", "saklar", "admin", "role", "permission", "skripsi", "reorder", "hapus_toko", "hapus_barang", "hapus_bahan"} {
+			if strings.Contains(lowerName, bad) {
+				t.Fatalf("nama aksi terlarang ditemukan di registry: %s", a.Nama)
+			}
+		}
+	}
+}
+
+func TestRegistryFilterIzin(t *testing.T) {
+	all := AllActions()
+
+	// 1. Superadmin -> semua aksi lolos
+	superAllowed := FilterActionsForUser("Superadmin", nil)
+	if len(superAllowed) != len(all) {
+		t.Fatalf("Superadmin harus dapat semua %d aksi, dapat %d", len(all), len(superAllowed))
+	}
+
+	// 2. Sales -> hanya sesuai daftar permission Sales + route tanpa RequirePermission
+	salesPerms := []string{
+		"app_nota", "manage_nota_jual", "view_riwayat_nota",
+		"view_riwayat_pesanan", "view_dashboard_sales",
+	}
+	salesAllowed := FilterActionsForUser("Sales", salesPerms)
+	salesMap := map[string]bool{}
+	for _, a := range salesAllowed {
+		salesMap[a.Nama] = true
+	}
+	mustAllowSales := []string{
+		"baca_notas", "baca_detail_nota", "baca_dashboard_sales",
+		"baca_kunjungan_toko", "baca_pesanan_riwayat", "baca_pesanan_detail",
+		"baca_bahan", "baca_toko", "baca_barang", "baca_profil_usaha",
+	}
+	for _, name := range mustAllowSales {
+		if !salesMap[name] {
+			t.Fatalf("Sales seharusnya boleh mengakses %s", name)
+		}
+	}
+	mustDenySales := []string{
+		"baca_kas", "baca_aset_live", "baca_pembelian", "baca_opname",
+		"baca_rangkuman", "baca_catatan_besar", "baca_produksi_masak",
+		"baca_sampah", "export_catatan_besar", "export_catatan_pesanan",
+	}
+	for _, name := range mustDenySales {
+		if salesMap[name] {
+			t.Fatalf("Sales TIDAK boleh mengakses %s", name)
+		}
+	}
+
+	// 3. Daftar permission kosong -> hanya aksi tanpa RequirePermission
+	emptyAllowed := FilterActionsForUser("Tamu", []string{})
+	for _, a := range emptyAllowed {
+		if len(a.PermissionsAny) > 0 {
+			t.Fatalf("User tanpa permission tidak boleh dapat aksi berizin: %s (%v)", a.Nama, a.PermissionsAny)
+		}
+	}
+	if len(emptyAllowed) != 4 {
+		t.Fatalf("User tanpa permission seharusnya hanya dapat 4 aksi baca publik-auth, dapat %d", len(emptyAllowed))
+	}
+}
+
+func TestFormatRupiahDanFuzzyMatch(t *testing.T) {
+	if got := FormatRupiah(1250000); got != "Rp 1.250.000" {
+		t.Fatalf("FormatRupiah salah: %s", got)
+	}
+	if got := FormatRupiah(-50000); got != "-Rp 50.000" {
+		t.Fatalf("FormatRupiah negatif salah: %s", got)
+	}
+
+	cands := []MatchCandidate{
+		{ID: 1, Name: "Toko Maju Jaya"},
+		{ID: 2, Name: "Toko Maju Bersama"},
+		{ID: 3, Name: "Bakery Berkah Solo"},
+	}
+	// Cocokkan nama toleran salah ketik
+	hit, amb := MatchEntity("bakery berkah sloo", cands)
+	if hit == nil || hit.ID != 3 {
+		t.Fatalf("seharusnya cocok Bakery Berkah Solo, got hit=%+v amb=%+v", hit, amb)
+	}
+	// Ambigu: dua toko mirip "Toko Maju"
+	hit2, amb2 := MatchEntity("Toko Maju", cands)
+	if hit2 != nil || len(amb2) < 2 {
+		t.Fatalf("seharusnya ambigu untuk 'Toko Maju', got hit=%+v amb=%+v", hit2, amb2)
+	}
+}
+
