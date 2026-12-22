@@ -671,6 +671,14 @@ func applyItemDateRules(item *BatchActionItem, defaultDate string, userText stri
 				item.Params["tanggal_lunas"] = baseDate
 			}
 		}
+	case "tulis_ubah_pesanan":
+		// Tanggal sesi hanya usulan tanggal lunas: tidak menimpa tanggal lunas lama dan tidak menyentuh tanggal kirim.
+		if !item.ExplicitTgl && getParamString(item.Params, "tanggal_lunas") == baseDate {
+			delete(item.Params, "tanggal_lunas")
+		}
+		if isLunas, ok := getParamBool(item.Params, "is_lunas", "lunas"); ok && isLunas {
+			item.Params[kunciLunasSesi] = baseDate
+		}
 	case "tulis_ubah_status_pembelian":
 		if !item.ExplicitTgl && getParamString(item.Params, "tanggal") == baseDate {
 			delete(item.Params, "tanggal")
@@ -1216,6 +1224,8 @@ func computeStepCashImpact(aksi string, params map[string]interface{}, prep Writ
 				}
 			}
 		}
+	case "tulis_buat_pesanan", "tulis_ubah_pesanan":
+		return dampakKasPesanan(aksi, bodyMap, prep, cache)
 	case "tulis_buat_nota":
 		if !cache.KasSyncOn {
 			return 0, 0
@@ -1304,7 +1314,7 @@ func buildConciseStepSummary(aksi string, params map[string]interface{}, prep Wr
 		lunas, _ := getParamBool(params, "is_lunas", "lunas")
 		st := "Belum Lunas"
 		if lunas {
-			st = "Lunas"
+			st = "Lunas " + FormatTanggalIndo(getParamString(bodyMap, "tanggal_lunas"))
 		}
 		var parts []string
 		tot := 0.0
@@ -1334,6 +1344,9 @@ func buildConciseStepSummary(aksi string, params map[string]interface{}, prep Wr
 		st := "Belum Lunas"
 		if lunas {
 			st = "Lunas"
+			if tglL := getParamString(bodyMap, "tanggal_lunas"); tglL != "" {
+				st += " (" + FormatTanggalIndo(tglL) + ")"
+			}
 		}
 		return fmt.Sprintf("Ubah status Pembelian #%d → %s", pid, st)
 	case "tulis_ubah_nota":
@@ -1391,15 +1404,31 @@ func buildConciseStepSummary(aksi string, params map[string]interface{}, prep Wr
 		toko := getParamString(params, "toko")
 		tgl := getParamString(params, "tanggal_kirim", "tanggal")
 		var brgs []string
-		for _, it := range parseItemsParam(params) {
-			brgs = append(brgs, fmt.Sprintf("%s %d", it.BarangName, it.BanyakKirim))
+		harga := reHargaSatuanPratinjau.FindAllStringSubmatch(prep.PreviewText, -1)
+		for i, it := range parseItemsParam(params) {
+			s := fmt.Sprintf("%s %d", it.BarangName, it.BanyakKirim)
+			if i < len(harga) {
+				s += " × " + harga[i][1]
+			}
+			if it.BanyakRetur > 0 {
+				s += fmt.Sprintf(" (retur %d)", it.BanyakRetur)
+			}
+			brgs = append(brgs, s)
 		}
+		potongan := ""
+		if d, _ := bodyMap["total_diskon"].(float64); d > 0 {
+			potongan += " - diskon " + FormatRupiah(d)
+		}
+		if v, _ := bodyMap["total_voucher"].(float64); v > 0 {
+			potongan += " - voucher " + FormatRupiah(v)
+		}
+		lunas, _ := bodyMap["is_lunas"].(bool)
 		tot := extractTotalBayarFromPreview(prep.PreviewText)
-		return fmt.Sprintf("Nota Baru %s (%s): %s = %s", toko, FormatTanggalIndo(tgl), strings.Join(brgs, ", "), FormatRupiah(tot))
+		return fmt.Sprintf("Nota Baru %s (%s): %s%s = %s, %s", toko, FormatTanggalIndo(tgl), strings.Join(brgs, ", "), potongan, FormatRupiah(tot), labelLunas(lunas))
 	case "tulis_buat_pesanan":
-		pemesan := getParamString(params, "nama_pemesan", "pemesan")
-		tgl := getParamString(params, "tanggal_kirim", "tanggal")
-		return fmt.Sprintf("Pesanan Baru %s (%s)", pemesan, FormatTanggalIndo(tgl))
+		return ringkasPesananBaru(bodyMap, prep)
+	case "tulis_ubah_pesanan":
+		return ringkasUbahPesanan(prep)
 	case "tulis_produksi_masak":
 		resep := getParamString(params, "resep")
 		batch, _ := getParamFloat(params, "jumlah_batch")
@@ -1930,12 +1959,23 @@ func applyQuickFixToBatchItem(it *BatchActionItem, iss *BatchItemIssue, reply st
 		}
 	}
 
+	// Tombol "Hari ini"/"Kemarin" untuk tanggal lunas PO bernilai "tanggal_lunas YYYY-MM-DD"
+	if it.Aksi == "tulis_ubah_pesanan" {
+		r = strings.TrimPrefix(r, "tanggal_lunas ")
+	}
+
 	// Tanggal
 	if tgl, ok := parsePhraseDate(r, nowWIB); ok {
 		if iss != nil && iss.Field == "tanggal_lunas" {
 			it.Params["tanggal_lunas"] = tgl
+			if it.Aksi == "tulis_ubah_pesanan" {
+				it.ExplicitTgl = true
+			}
 		} else if it.Aksi == "tulis_buat_nota" || it.Aksi == "tulis_buat_pesanan" {
 			it.Params["tanggal_kirim"] = tgl
+		} else if lunasPO, _ := getParamBool(it.Params, "is_lunas", "lunas"); it.Aksi == "tulis_ubah_pesanan" && lunasPO {
+			it.Params["tanggal_lunas"] = tgl
+			it.ExplicitTgl = true
 		} else if it.Aksi == "tulis_ubah_nota" || it.Aksi == "tulis_ubah_status_pembelian" {
 			it.Params["tanggal_lunas"] = tgl
 		} else {
@@ -2065,7 +2105,7 @@ func TryHandleBatchDraftReply(ctx context.Context, uc UserContext, draft *BatchD
 						applyQuickFixToBatchItem(&items[i], iss, "tanggal "+tgl, ref, nowWIB)
 						anyApplied = true
 					} else if getParamString(items[i].Params, "tanggal", "tanggal_kirim") == "" &&
-						items[i].Aksi != "tulis_ubah_nota" && items[i].Aksi != "tulis_ubah_status_pembelian" {
+						items[i].Aksi != "tulis_ubah_nota" && items[i].Aksi != "tulis_ubah_status_pembelian" && items[i].Aksi != "tulis_ubah_pesanan" {
 						applyQuickFixToBatchItem(&items[i], nil, "tanggal "+tgl, ref, nowWIB)
 						anyApplied = true
 					}
@@ -2438,6 +2478,9 @@ func handleAppendToActiveSesi(uc UserContext, sesiRec *models.AsistenPending, se
 				explicitTgl = true
 			}
 		}
+		if rapikanLunasPesanan(sub.Aksi, p, effectiveText, len(rawSubs) == 1, false, false, nowWIB) {
+			explicitTgl = true
+		}
 		item := BatchActionItem{
 			Aksi:        sub.Aksi,
 			Params:      p,
@@ -2550,6 +2593,9 @@ func handleStandaloneBatchInput(ctx context.Context, uc UserContext, activePrevi
 			if t != "" && t != defaultDate {
 				explicitTgl = true
 			}
+		}
+		if rapikanLunasPesanan(sub.Aksi, p, effectiveText, len(intent.DaftarAksi) == 1, false, false, NowWIB()) {
+			explicitTgl = true
 		}
 		items = append(items, BatchActionItem{
 			Aksi:        sub.Aksi,
@@ -2695,12 +2741,15 @@ func handleBatchPreviewGeminiResult(ctx context.Context, uc UserContext, bp *Bat
 					Pesan:     fmt.Sprintf("Aksi %s tidak dapat ditambahkan ke paket massal.", sub.Aksi),
 				}
 			}
+			p := cloneParams(sub.Params)
+			tegas := rapikanLunasPesanan(sub.Aksi, p, effectiveText, len(incoming) == 1, false, false, NowWIB())
 			items = append(items, BatchActionItem{
-				Aksi:      sub.Aksi,
-				Params:    cloneParams(sub.Params),
-				RawText:   effectiveText,
-				AutoDate:  tglDef,
-				ActiveKat: bp.ActiveKategori,
+				Aksi:        sub.Aksi,
+				Params:      p,
+				RawText:     effectiveText,
+				AutoDate:    tglDef,
+				ActiveKat:   bp.ActiveKategori,
+				ExplicitTgl: tegas,
 			})
 		}
 		return FinalizeBatchItems(ctx, uc, items, tglDef, bp.ActiveKategori, ref, logInput, intent.Transkrip)
@@ -2712,7 +2761,10 @@ func handleBatchPreviewGeminiResult(ctx context.Context, uc UserContext, bp *Bat
 		matchedIdxs := findMatchingBatchItemIndices(items, sub.Aksi, sub.Params, ref)
 		if len(matchedIdxs) == 1 {
 			idx := matchedIdxs[0]
+			sudahLunas, _ := getParamBool(items[idx].Params, "is_lunas", "lunas")
+			tegas := rapikanLunasPesanan(sub.Aksi, sub.Params, effectiveText, true, false, sudahLunas, NowWIB())
 			items[idx] = mergeCorrectionIntoBatchItem(items[idx], sub.Params, ref)
+			items[idx].ExplicitTgl = items[idx].ExplicitTgl || tegas
 			tglDef := bp.SesiTanggal
 			if tglDef == "" {
 				tglDef = inferCommonBatchDate(items)

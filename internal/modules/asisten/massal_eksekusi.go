@@ -437,7 +437,7 @@ func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContex
 
 	var b strings.Builder
 	if uncertain {
-		b.WriteString(fmt.Sprintf("⚠️ Status catatan nomor %d (%s) BELUM PASTI karena terjadi timeout saat menyimpan (belum ditemukan ID baru yang terkonfirmasi).\n", failedStep.Nomor, failedStep.Ringkasan))
+		b.WriteString(fmt.Sprintf("⚠️ Status catatan nomor %d (%s) BELUM PASTI karena terjadi timeout saat menyimpan (belum ditemukan ID baru yang terkonfirmasi).\n", failedStep.Nomor, barisPertama(failedStep.Ringkasan)))
 		if len(savedNums) > 0 {
 			b.WriteString(fmt.Sprintf("• Sudah terkonfirmasi tersimpan: nomor %s (%d catatan)\n", strings.Join(savedNums, ", "), len(savedNums)))
 		} else {
@@ -452,7 +452,7 @@ func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContex
 		}
 		b.WriteString("\nMohon cek dulu di aplikasi apakah catatan nomor " + fmt.Sprintf("%d", failedStep.Nomor) + " sudah masuk atau belum sebelum menyimpan sisanya. Jika ternyata sudah masuk, ketik 'nomor 1 hapus' pada pratinjau sisa di bawah sebelum klik Simpan.\n\n" + remPreviewText)
 	} else {
-		b.WriteString(fmt.Sprintf("⚠️ Penyimpanan dihentikan pada catatan nomor %d (%s): %s\n", failedStep.Nomor, failedStep.Ringkasan, failReason))
+		b.WriteString(fmt.Sprintf("⚠️ Penyimpanan dihentikan pada catatan nomor %d (%s): %s\n", failedStep.Nomor, barisPertama(failedStep.Ringkasan), failReason))
 		if len(savedNums) > 0 {
 			b.WriteString(fmt.Sprintf("• Sudah tersimpan: nomor %s (%d catatan)\n", strings.Join(savedNums, ", "), len(savedNums)))
 		} else {

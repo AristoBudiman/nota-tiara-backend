@@ -421,7 +421,7 @@ func pickPrimaryWriteDateField(aksiDef AksiDef, params map[string]interface{}) s
 	}
 	// Jika pengguna sedang mengisi tanggal_lunas (is_lunas=true pada ubah nota/pembelian)
 	if v, ok := getParamBool(params, "is_lunas", "lunas"); ok && v &&
-		(aksiDef.Nama == "tulis_ubah_nota" || aksiDef.Nama == "tulis_ubah_status_pembelian") {
+		(aksiDef.Nama == "tulis_ubah_nota" || aksiDef.Nama == "tulis_ubah_status_pembelian" || aksiDef.Nama == "tulis_ubah_pesanan") {
 		return "tanggal_lunas"
 	}
 	if strings.Contains(aksiDef.ParamSchema, `"tanggal_kirim"`) {

@@ -703,9 +703,9 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 	if isLunas {
 		if newTglLunas != "" && IsValidDateYYYYMMDD(newTglLunas) {
 			tglLunasStr = newTglLunas
-		} else if nota.IsLunas && nota.TanggalLunas != nil && len(*nota.TanggalLunas) >= 10 {
-			// Nota memang sudah lunas sebelumnya; pertahankan tanggal lunas lama
-			tglLunasStr = (*nota.TanggalLunas)[:10]
+		} else if lama := tanggalLunasWIB(nota.TanggalLunas); nota.IsLunas && lama != "" {
+			// Nota memang sudah lunas sebelumnya; pertahankan tanggal lunas lama (dibaca sebagai WIB)
+			tglLunasStr = lama
 		} else {
 			// Perbaikan #6: ubah nota menjadi lunas WAJIB menyebut tanggal lunas — jangan otomatis hari ini!
 			return WritePrepareResult{
@@ -716,7 +716,7 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 				MissingFields: []string{"tanggal_lunas"},
 			}
 		}
-		if !nota.IsLunas || (newTglLunas != "" && (nota.TanggalLunas == nil || !strings.HasPrefix(*nota.TanggalLunas, tglLunasStr))) {
+		if !nota.IsLunas || (newTglLunas != "" && tanggalLunasWIB(nota.TanggalLunas) != tglLunasStr) {
 			changes = append(changes, fmt.Sprintf("• Tanggal Lunas: %s", FormatTanggalIndo(tglLunasStr)))
 		}
 	}

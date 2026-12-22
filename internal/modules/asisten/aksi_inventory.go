@@ -429,7 +429,7 @@ func prepareCatatPembelian(_ context.Context, _ UserContext, params map[string]i
 	}
 	stLunas := "Belum Lunas (Hutang)"
 	if isLunas {
-		stLunas = "Lunas"
+		stLunas = fmt.Sprintf("Lunas (tanggal lunas %s)", FormatTanggalIndo(tglLunas))
 	}
 	msg := fmt.Sprintf("Pratinjau Catat Pembelian Bahan:\n• Tanggal: %s\n• Pembayaran: %s\n• Keterangan: %s\n\nRincian:\n%s\n\n• Total Biaya: %s\n\nSilakan klik Simpan atau Batal.",
 		FormatTanggalIndo(tgl), stLunas, keterangan, strings.Join(lines, "\n"), FormatRupiah(grandTotal))

@@ -528,8 +528,13 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 			oldCtxForDate = activePreview.OriginalParams
 		}
 	}
+	rapikanLunasPesanan(aksiDef.Nama, intent.Params, effectiveText, true, draftMenungguTanggalLunas(activeDraft, aksiDef.Nama), true, NowWIB())
 	dateNorm := NormalizeActionDatesWithContext(aksiDef, intent.Params, effectiveText, NowWIB(), oldCtxForDate)
 	normParams := dateNorm.Params
+	if !konteksPesananLunas(aksiDef.Nama, activeDraft, activePreview) {
+		normParams = cloneParams(normParams) // hasil fungsi pusat jangan ikut berubah
+		buangLunasLiar(aksiDef.Nama, normParams, effectiveText, true)
+	}
 
 	// Perbaikan 7: Mesin pertanyaan data bebas (tanya_data)
 	if aksiDef.Nama == "tanya_data" {

@@ -131,7 +131,16 @@ func TestTahap4LainnyaIntegration(t *testing.T) {
 	database.DB.Order("id desc").First(&po)
 	record("tulis_buat_pesanan", "LULUS ("+po.NoNota+")", "Ditolak (403)", fmt.Sprintf("Total %s, Sisa %s", FormatRupiah(po.TotalBayar), FormatRupiah(po.SisaTagihan)))
 
-	execAndAssert("tulis_ubah_pesanan", map[string]interface{}{"pesanan_id": po.ID, "status": "DIPROSES", "is_lunas": true}, nil)
+	execAndAssert("tulis_ubah_pesanan", map[string]interface{}{"pesanan_id": po.ID, "status": "DIPROSES"}, nil)
+	// Perbaikan 9: lunas tanpa tanggal harus ditanya dulu
+	rLunas := runAs(ucSuper, "pesanan Ibu Sari Uji lunas", &GeminiIntentResult{Aksi: "tulis_ubah_pesanan", Params: map[string]interface{}{"pesanan_id": po.ID, "is_lunas": true}})
+	if rLunas.Status != "draf" {
+		t.Fatalf("PO lunas tanpa tanggal harus ditanya, dapat: %+v", rLunas)
+	}
+	rLunas = HandleAsistenInput(ctx, ucSuper, "hari ini", nil, "")
+	if r := HandleKonfirmasi(ctx, ucSuper, rLunas.PendingID, "simpan"); r.Status != "disimpan" {
+		t.Fatalf("PO lunas hari ini gagal disimpan: %+v", r)
+	}
 	database.DB.First(&po, po.ID)
 	record("tulis_ubah_pesanan", "LULUS", "Ditolak (403)", fmt.Sprintf("Status=%s, Lunas=%v", po.Status, po.IsLunas))
 

@@ -330,6 +330,18 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 		return WritePrepareResult{Rejected: true, Message: "Minimal harus ada 1 barang pesanan."}
 	}
 
+	if isLunas {
+		// Route buat PO tidak menyimpan tanggal lunas, jadi PO baru tidak dibuat langsung lunas.
+		return WritePrepareResult{
+			NeedsInput: true,
+			Message: fmt.Sprintf("PO baru untuk %s belum bisa langsung ditandai Lunas, karena tanggal lunasnya tidak akan tersimpan. Buat sebagai Belum Lunas dulu? Setelah tersimpan, tulis misalnya: 'pesanan %s lunas kemarin'.",
+				namaPemesan, namaPemesan),
+			Tombol:        []TombolPilihan{{Label: "Buat sebagai Belum Lunas", Nilai: "status belum lunas"}},
+			DraftParams:   normPOParams,
+			MissingFields: []string{"is_lunas"},
+		}
+	}
+
 	sisa := totalBayar + ongkir - dp - voucher
 	noNota := ""
 	if rNext, err := CallInternalAPI(ctx, http.MethodGet, fmt.Sprintf("/api/pesanan/next-number?toko_id=%s&tanggal=%s", tokoIDQuery, tgl), uc.Token, nil); err == nil && rNext.StatusCode == 200 {
@@ -354,9 +366,13 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 		"details":           payloadDetails,
 	}
 
-	msg := fmt.Sprintf("Pratinjau Buat Nota Pesanan (PO):\n• No. PO: %s\n• Pemesan: %s\n• Pengambilan: %s (%s)\n• Tanggal Kirim: %s\n\nBarang:\n%s\n\n• Subtotal: %s | Ongkir: %s | DP: %s | Voucher: %s\n• Sisa Tagihan: %s\n\nSilakan klik Simpan atau Batal.",
-		noNota, namaPemesan, jenis, tokoName, FormatTanggalIndo(tgl), strings.Join(lines, "\n"),
-		FormatRupiah(totalBayar), FormatRupiah(ongkir), FormatRupiah(dp), FormatRupiah(voucher), FormatRupiah(sisa))
+	catatanDP := ""
+	if dp > 0 && ReadKasSyncEnabled() {
+		catatanDP = "\n" + catatanKasDPBaru
+	}
+	msg := fmt.Sprintf("Pratinjau Buat Nota Pesanan (PO):\n• No. PO: %s\n• Pemesan: %s\n• Pengambilan: %s (%s)\n• Tanggal Kirim: %s\n• Status Pengambilan: %s\n• Pembayaran: %s\n\nBarang:\n%s\n\n• Subtotal: %s | Ongkir: %s | DP: %s | Voucher: %s\n• Sisa Tagihan: %s%s\n\nSilakan klik Simpan atau Batal.",
+		noNota, namaPemesan, jenis, tokoName, FormatTanggalIndo(tgl), status, labelLunas(isLunas), strings.Join(lines, "\n"),
+		FormatRupiah(totalBayar), FormatRupiah(ongkir), FormatRupiah(dp), FormatRupiah(voucher), FormatRupiah(sisa), catatanDP)
 
 	return WritePrepareResult{
 		Ready:       true,
@@ -366,7 +382,7 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 		PayloadBody: payload,
 		SidikData:   HashFingerprint(map[string]interface{}{"pemesan": namaPemesan, "tgl": tgl, "total": totalBayar}),
 		PreviewText: msg,
-		Meta:        map[string]interface{}{"pemesan": namaPemesan},
+		Meta:        map[string]interface{}{"pemesan": namaPemesan, "nama_toko": tokoName},
 	}
 }
 
@@ -397,9 +413,13 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 	newOngkir, hasOngkir := getParamFloat(params, "ongkir")
 	newVoucher, hasVoucher := getParamFloat(params, "total_voucher", "voucher")
 	newTgl := getParamString(params, "tanggal_kirim_baru")
+	newTglLunas := getParamString(params, "tanggal_lunas")
+	if !IsValidDateYYYYMMDD(newTglLunas) {
+		newTglLunas = ""
+	}
 
 	poTgl := normalizeDateOnly(po.TanggalKirim)
-	if newNama == "" && newStatus == "" && !hasLunas && !hasDP && !hasOngkir && !hasVoucher && newTgl == "" {
+	if newNama == "" && newStatus == "" && !hasLunas && !hasDP && !hasOngkir && !hasVoucher && newTgl == "" && (newTglLunas == "" || !po.IsLunas) {
 		return WritePrepareResult{
 			NeedsInput:    true,
 			Message:       fmt.Sprintf("Bagian apa dari pesanan %s (%s) yang ingin diubah? (misal: status, lunas, DP, ongkir, voucher, atau nama pemesan).", po.NoNota, po.NamaPemesan),
@@ -432,7 +452,7 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 		status = newStatus
 	}
 	if hasLunas && newLunas != isLunas {
-		changes = append(changes, fmt.Sprintf("• Lunas: %v → %v", isLunas, newLunas))
+		changes = append(changes, fmt.Sprintf("• Pembayaran: %s → %s", labelLunas(isLunas), labelLunas(newLunas)))
 		isLunas = newLunas
 	}
 	if hasDP && newDP != dp {
@@ -452,13 +472,56 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 		tgl = newTgl
 	}
 
+	normPOEdit := MergeDraftParams(params, map[string]interface{}{
+		"pesanan_id":   po.ID,
+		"no_nota":      po.NoNota,
+		"nama_pemesan": po.NamaPemesan,
+		"tanggal":      poTgl,
+	})
+
+	// Urutan: disebut pengguna -> tanggal lunas lama -> tanggal sesi -> tanya. Tidak pernah diam-diam hari ini.
 	tglLunas := ""
 	if isLunas {
-		if po.TanggalLunas != nil && len(*po.TanggalLunas) >= 10 {
-			tglLunas = (*po.TanggalLunas)[:10]
-		} else {
-			tglLunas = TodayWIB()
+		tglLunasLama := ""
+		if po.IsLunas {
+			tglLunasLama = tanggalLunasWIB(po.TanggalLunas)
 		}
+		tglSesi := getParamString(params, kunciLunasSesi)
+		switch {
+		case newTglLunas != "":
+			tglLunas = newTglLunas
+		case tglLunasLama != "":
+			tglLunas = tglLunasLama
+		case IsValidDateYYYYMMDD(tglSesi):
+			tglLunas = tglSesi
+		default:
+			tanya := fmt.Sprintf("Pesanan %s (%s) akan ditandai Lunas. Kapan tanggal pelunasannya?", po.NoNota, po.NamaPemesan)
+			if po.IsLunas {
+				tanya = fmt.Sprintf("Pesanan %s (%s) sudah lunas, tetapi tanggal lunasnya kosong. Kapan tanggal pelunasannya?", po.NoNota, po.NamaPemesan)
+			}
+			return WritePrepareResult{
+				NeedsInput:    true,
+				Message:       tanya,
+				Tombol:        DateLunasQuickButtons(),
+				DraftParams:   normPOEdit,
+				MissingFields: []string{"tanggal_lunas"},
+			}
+		}
+		if tglLunasLama != "" && tglLunasLama != tglLunas {
+			changes = append(changes, fmt.Sprintf("• Tanggal Lunas: %s → %s", FormatTanggalIndo(tglLunasLama), FormatTanggalIndo(tglLunas)))
+		} else {
+			changes = append(changes, fmt.Sprintf("• Tanggal Lunas: %s", FormatTanggalIndo(tglLunas)))
+		}
+		if dp > 0 && tglLunas != tglLunasLama && tglLunas != TodayWIB() && ReadKasSyncEnabled() {
+			changes = append(changes, fmt.Sprintf("ℹ️ Tanggal kas DP ikut menjadi %s.", FormatTanggalIndo(tglLunas)))
+		}
+	}
+	if len(changes) == 0 {
+		changes = append(changes, "• Tidak ada perubahan nilai dari data saat ini.")
+	}
+	lunasLama := 0.0
+	if po.IsLunas && po.SisaTagihan > 0 {
+		lunasLama = po.SisaTagihan
 	}
 
 	// Kirim ulang seluruh detail pesanan utuh (D3)
@@ -501,12 +564,6 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 	}
 
 	msg := fmt.Sprintf("Pratinjau Ubah Nota Pesanan %s:\n%s\n\nSilakan klik Simpan atau Batal.", po.NoNota, strings.Join(changes, "\n"))
-	normPOEdit := MergeDraftParams(params, map[string]interface{}{
-		"pesanan_id":   po.ID,
-		"no_nota":      po.NoNota,
-		"nama_pemesan": po.NamaPemesan,
-		"tanggal":      poTgl,
-	})
 	return WritePrepareResult{
 		Ready:       true,
 		DraftParams: normPOEdit,
@@ -518,6 +575,8 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 		Meta: map[string]interface{}{
 			"pesanan_id":      po.ID,
 			"original_params": normPOEdit,
+			"dp_lama":         po.UangMuka,
+			"lunas_lama":      lunasLama,
 		},
 	}
 }
