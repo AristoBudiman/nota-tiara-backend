@@ -420,8 +420,13 @@ func TestRegistryTidakMemuatKelompokC(t *testing.T) {
 			}
 		}
 		lowerName := strings.ToLower(a.Nama)
-		for _, bad := range []string{"tutup_buku", "saklar", "admin", "role", "permission", "skripsi", "reorder", "hapus_toko", "hapus_barang", "hapus_bahan"} {
+		for _, bad := range []string{"tutup_buku", "saklar", "admin", "role", "permission", "skripsi", "reorder"} {
 			if strings.Contains(lowerName, bad) {
+				t.Fatalf("nama aksi terlarang ditemukan di registry: %s", a.Nama)
+			}
+		}
+		for _, exactBad := range []string{"tulis_hapus_toko", "tulis_hapus_barang", "tulis_hapus_bahan", "tulis_hapus_satuan", "tulis_hapus_resep", "tulis_hapus_komposit"} {
+			if lowerName == exactBad {
 				t.Fatalf("nama aksi terlarang ditemukan di registry: %s", a.Nama)
 			}
 		}

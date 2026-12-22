@@ -2,6 +2,7 @@ package asisten
 
 import (
 	"context"
+	"fmt"
 	"strings"
 )
 
@@ -532,6 +533,389 @@ func initRegistry() {
 		RecheckTulis:   recheckHapusKas,
 		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
 			return afterSaveKas(ctx, uc, apiResp, meta, "dihapus")
+		},
+	})
+
+	// === KELOMPOK B: NOTA PESANAN (PO) ===
+	registerAksi(AksiDef{
+		Nama:           "tulis_buat_pesanan",
+		Jenis:          "tulis",
+		Label:          "Buat nota pesanan (PO)",
+		Deskripsi:      "Membuat nota pesanan baru. Wajib: nama_pemesan, tanggal_kirim (JANGAN diisi default), jenis_pengambilan (PABRIK/MITRA + toko jika MITRA), items [{barang, banyak, harga_jual}].",
+		ParamSchema:    `{"nama_pemesan": "wajib", "tanggal_kirim": "YYYY-MM-DD wajib", "jenis_pengambilan": "PABRIK|MITRA wajib", "toko": "wajib jika MITRA", "items": [{"barang": "nama", "banyak": 10, "harga_jual": 17000}], "ongkir": 0, "uang_muka": 0, "total_voucher": 0, "is_lunas": false}`,
+		PermissionsAny: []string{"manage_nota_pesanan"},
+		Route:          "POST /api/pesanan",
+		PrepareTulis:   prepareBuatPesanan,
+		AfterSaveTulis: afterSaveBuatPesanan,
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_pesanan",
+		Jenis:          "tulis",
+		Label:          "Ubah nota pesanan (PO)",
+		Deskripsi:      "Mengubah nota pesanan yang sudah ada (status, lunas, DP, ongkir, voucher, nama pemesan, tanggal kirim).",
+		ParamSchema:    `{"pesanan_id": "opsional", "no_nota": "opsional", "nama_pemesan": "opsional", "status": "opsional", "is_lunas": "bool opsional", "uang_muka": "opsional", "ongkir": "opsional", "total_voucher": "opsional"}`,
+		PermissionsAny: []string{"manage_nota_pesanan"},
+		Route:          "POST /api/pesanan/:id",
+		PrepareTulis:   prepareUbahPesanan,
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, _ ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPesananByMeta(ctx, uc, meta)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSavePesananVerb(ctx, uc, meta, "diperbarui")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_batal_pesanan",
+		Jenis:          "tulis",
+		Label:          "Batalkan nota pesanan (PO)",
+		Deskripsi:      "Membatalkan nota pesanan (PO).",
+		ParamSchema:    `{"pesanan_id": "opsional", "no_nota": "opsional", "nama_pemesan": "opsional"}`,
+		PermissionsAny: []string{"manage_nota_pesanan"},
+		Route:          "PUT /api/pesanan/:id/batal",
+		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareBatalPulihkanPesanan(ctx, uc, p, true)
+		},
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, _ ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPesananByMeta(ctx, uc, meta)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSavePesananVerb(ctx, uc, meta, "dibatalkan")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_pulihkan_pesanan",
+		Jenis:          "tulis",
+		Label:          "Pulihkan nota pesanan (PO)",
+		Deskripsi:      "Memulihkan nota pesanan (PO) yang dibatalkan.",
+		ParamSchema:    `{"pesanan_id": "opsional", "no_nota": "opsional", "nama_pemesan": "opsional"}`,
+		PermissionsAny: []string{"manage_nota_pesanan"},
+		Route:          "PUT /api/pesanan/:id/pulihkan",
+		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareBatalPulihkanPesanan(ctx, uc, p, false)
+		},
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, _ ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPesananByMeta(ctx, uc, meta)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSavePesananVerb(ctx, uc, meta, "dipulihkan")
+		},
+	})
+
+	// === KELOMPOK B: PEMBELIAN BAHAN ===
+	registerAksi(AksiDef{
+		Nama:           "tulis_catat_pembelian",
+		Jenis:          "tulis",
+		Label:          "Catat pembelian bahan baku",
+		Deskripsi:      "Mencatat belanja bahan baku (otomatis konversi satuan dan tambah stok). Wajib: bahan, qty, satuan, harga/subtotal, tanggal, is_lunas.",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "is_lunas": "bool wajib", "keterangan": "opsional", "items": [{"bahan": "nama", "qty": 2, "satuan": "Sak", "subtotal": 450000}]}`,
+		PermissionsAny: []string{"manage_pembelian"},
+		Route:          "POST /api/pembelian",
+		PrepareTulis:   prepareCatatPembelian,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveBahanStockReport(ctx, uc, meta, "✅ Pembelian bahan berhasil dicatat!")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_status_pembelian",
+		Jenis:          "tulis",
+		Label:          "Ubah status lunas pembelian",
+		Deskripsi:      "Mengubah status lunas/belum lunas pada nota pembelian bahan.",
+		ParamSchema:    `{"pembelian_id": "angka wajib", "is_lunas": "bool wajib", "tanggal_lunas": "YYYY-MM-DD opsional"}`,
+		PermissionsAny: []string{"manage_pembelian"},
+		Route:          "PUT /api/pembelian/:id/status",
+		PrepareTulis:   prepareUbahStatusPembelian,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Status pembayaran pembelian #%v berhasil diperbarui!", meta["pembelian_id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_pembelian",
+		Jenis:          "tulis",
+		Label:          "Hapus/batalkan pembelian bahan",
+		Deskripsi:      "Membatalkan nota pembelian bahan dan mengurangi stok kembali.",
+		ParamSchema:    `{"pembelian_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_pembelian"},
+		Route:          "DELETE /api/pembelian/:id",
+		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusPulihkanPembelian(ctx, uc, p, true)
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Pembelian #%v berhasil dibatalkan dan stok disesuaikan kembali!", meta["pembelian_id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_pulihkan_pembelian",
+		Jenis:          "tulis",
+		Label:          "Pulihkan pembelian bahan",
+		Deskripsi:      "Memulihkan nota pembelian bahan yang dibatalkan.",
+		ParamSchema:    `{"pembelian_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_pembelian"},
+		Route:          "PUT /api/pembelian/:id/pulihkan",
+		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusPulihkanPembelian(ctx, uc, p, false)
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Pembelian #%v berhasil dipulihkan!", meta["pembelian_id"])
+		},
+	})
+
+	// === KELOMPOK B: PRODUKSI, BARANG RUSAK, PECAH BARANG, OPNAME, SATUAN FAVORIT ===
+	registerAksi(AksiDef{
+		Nama:           "tulis_produksi_masak",
+		Jenis:          "tulis",
+		Label:          "Catat produksi masak (batch)",
+		Deskripsi:      "Mencatat produksi masak resep adonan (memotong stok bahan). Wajib: tanggal, resep, jumlah_batch.",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "resep": "nama resep wajib", "jumlah_batch": "angka > 0 wajib"}`,
+		PermissionsAny: []string{"manage_produksi_masak"},
+		Route:          "POST /api/produksi/masak",
+		PrepareTulis:   prepareProduksiMasak,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Produksi masak (%v) berhasil dicatat dan stok bahan terpotong!", meta["resep"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_produksi_masak",
+		Jenis:          "tulis",
+		Label:          "Hapus catatan produksi masak",
+		Deskripsi:      "Membatalkan catatan produksi masak berdasarkan ID dan mengembalikan stok bahan.",
+		ParamSchema:    `{"masak_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_produksi_masak"},
+		Route:          "DELETE /api/produksi/masak/:id",
+		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusByID(p, "masak_id", "produksi masak", "/api/produksi/masak")
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Catatan produksi masak #%v berhasil dibatalkan dan stok bahan dikembalikan!", meta["id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_produksi_matang",
+		Jenis:          "tulis",
+		Label:          "Catat produksi matang",
+		Deskripsi:      "Mencatat hasil roti matang (memotong kemasan/komposit). Wajib: tanggal, barang, qty_matang.",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "barang": "nama barang wajib", "qty_matang": "angka > 0 wajib"}`,
+		PermissionsAny: []string{"manage_produksi_matang"},
+		Route:          "POST /api/produksi/matang",
+		PrepareTulis:   prepareProduksiMatang,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Produksi matang (%v) berhasil dicatat!", meta["barang"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_produksi_matang",
+		Jenis:          "tulis",
+		Label:          "Hapus catatan produksi matang",
+		Deskripsi:      "Membatalkan catatan produksi matang berdasarkan ID dan mengembalikan stok kemasan.",
+		ParamSchema:    `{"matang_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_produksi_matang"},
+		Route:          "DELETE /api/produksi/matang/:id",
+		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusByID(p, "matang_id", "produksi matang", "/api/produksi/matang")
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Catatan produksi matang #%v berhasil dibatalkan!", meta["id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_barang_rusak",
+		Jenis:          "tulis",
+		Label:          "Catat barang rusak/afkir",
+		Deskripsi:      "Mencatat roti rusak/afkir. Wajib: tanggal, barang, qty, keterangan.",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "barang": "nama barang wajib", "qty": "angka > 0 wajib", "keterangan": "string wajib"}`,
+		PermissionsAny: []string{"manage_barang_rusak"},
+		Route:          "POST /api/inventory/rusak",
+		PrepareTulis:   prepareBarangRusak,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Barang rusak/afkir (%v) berhasil dicatat!", meta["barang"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_barang_rusak",
+		Jenis:          "tulis",
+		Label:          "Hapus catatan barang rusak",
+		Deskripsi:      "Menghapus catatan barang rusak berdasarkan ID.",
+		ParamSchema:    `{"rusak_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_barang_rusak"},
+		Route:          "DELETE /api/inventory/rusak/:id",
+		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusByID(p, "rusak_id", "barang rusak", "/api/inventory/rusak")
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Catatan barang rusak #%v berhasil dihapus!", meta["id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_pecah_barang",
+		Jenis:          "tulis",
+		Label:          "Catat pecah barang (konversi)",
+		Deskripsi:      "Mencatat pemecahan bahan utuh menjadi bahan hasil. Wajib: tanggal, bahan_asal, qty_asal, hasil [{bahan_hasil, qty_hasil}].",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "bahan_asal": "nama bahan", "qty_asal": 1, "hasil": [{"bahan_hasil": "nama", "qty_hasil": 20}], "keterangan": "opsional"}`,
+		PermissionsAny: []string{"manage_pecah_barang"},
+		Route:          "POST /api/inventory/pecah-barang",
+		PrepareTulis:   preparePecahBarang,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveBahanStockReport(ctx, uc, meta, "✅ Pecah barang berhasil dicatat!")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_pecah_barang",
+		Jenis:          "tulis",
+		Label:          "Hapus catatan pecah barang",
+		Deskripsi:      "Membatalkan riwayat pecah barang berdasarkan ID dan mengembalikan stok.",
+		ParamSchema:    `{"pecah_id": "angka wajib"}`,
+		PermissionsAny: []string{"manage_pecah_barang"},
+		Route:          "DELETE /api/inventory/pecah-barang/:id",
+		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+			return prepareHapusByID(p, "pecah_id", "pecah barang", "/api/inventory/pecah-barang")
+		},
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Riwayat pecah barang #%v dibatalkan dan stok dikembalikan!", meta["id"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_opname",
+		Jenis:          "tulis",
+		Label:          "Catat stock opname bahan",
+		Deskripsi:      "Melakukan stock opname fisik bahan baku (otomatis konversi satuan). Wajib: bahan, stok_fisik, satuan.",
+		ParamSchema:    `{"bahan": "nama bahan wajib", "stok_fisik": "angka >= 0 wajib", "satuan": "satuan wajib", "keterangan": "opsional"}`,
+		PermissionsAny: []string{"manage_opname"},
+		Route:          "POST /api/opname",
+		PrepareTulis:   prepareOpname,
+		RecheckTulis:   recheckOpname,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveBahanStockReport(ctx, uc, meta, "✅ Stock opname berhasil dicatat!")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_satuan_favorit",
+		Jenis:          "tulis",
+		Label:          "Ubah satuan favorit bahan",
+		Deskripsi:      "Mengubah satuan tampilan favorit untuk sebuah bahan.",
+		ParamSchema:    `{"bahan": "nama bahan wajib", "satuan_terpilih": "nama satuan atau 'dasar' wajib"}`,
+		PermissionsAny: []string{"manage_master_bahan"},
+		Route:          "PUT /api/bahan/:id/satuan-terpilih",
+		PrepareTulis:   prepareSatuanFavorit,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveBahanStockReport(ctx, uc, meta, "✅ Satuan favorit bahan berhasil diubah!")
+		},
+	})
+
+	// === KELOMPOK B: MASTER TAMBAH/UBAH, SATUAN, SAMPAH, SNAPSHOT ASET ===
+	registerAksi(AksiDef{
+		Nama:           "tulis_tambah_toko",
+		Jenis:          "tulis",
+		Label:          "Tambah master toko baru",
+		Deskripsi:      "Menambah toko mitra baru. Wajib: nama_toko, alamat, no_telp.",
+		ParamSchema:    `{"nama_toko": "wajib", "alamat": "wajib", "no_telp": "wajib", "siklus": "Harian|SiklusDua|KamisSenin|JumatSelasa|SabtuRabu opsional"}`,
+		PermissionsAny: []string{"manage_master_toko"},
+		Route:          "POST /api/tokos",
+		PrepareTulis:   prepareTambahToko,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Toko '%v' berhasil ditambahkan!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_toko",
+		Jenis:          "tulis",
+		Label:          "Ubah data master toko",
+		Deskripsi:      "Mengubah data toko mitra yang sudah ada.",
+		ParamSchema:    `{"toko": "nama toko wajib", "nama_baru": "opsional", "alamat": "opsional", "no_telp": "opsional", "siklus": "opsional"}`,
+		PermissionsAny: []string{"manage_master_toko"},
+		Route:          "PUT /api/tokos/:id",
+		PrepareTulis:   prepareUbahToko,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Data toko '%v' berhasil diperbarui!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_tambah_barang",
+		Jenis:          "tulis",
+		Label:          "Tambah master barang baru",
+		Deskripsi:      "Menambah produk/roti baru ke master barang. Wajib: nama_barang, harga_default.",
+		ParamSchema:    `{"nama_barang": "wajib", "harga_default": "angka > 0 wajib", "masa_simpan": "hari opsional"}`,
+		PermissionsAny: []string{"manage_master_barang"},
+		Route:          "POST /api/barangs",
+		PrepareTulis:   prepareTambahBarang,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Barang '%v' berhasil ditambahkan!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_barang",
+		Jenis:          "tulis",
+		Label:          "Ubah data master barang",
+		Deskripsi:      "Mengubah data master barang (nama, harga default, masa simpan).",
+		ParamSchema:    `{"barang": "nama barang wajib", "nama_baru": "opsional", "harga_default": "angka opsional", "masa_simpan": "hari opsional"}`,
+		PermissionsAny: []string{"manage_master_barang"},
+		Route:          "PUT /api/barangs/:id",
+		PrepareTulis:   prepareUbahBarang,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Data barang '%v' berhasil diperbarui!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_tambah_bahan",
+		Jenis:          "tulis",
+		Label:          "Tambah master bahan baku baru",
+		Deskripsi:      "Menambah master bahan baku baru. Wajib: nama_bahan, satuan, batas_minimum, harga_saat_ini.",
+		ParamSchema:    `{"nama_bahan": "wajib", "satuan": "wajib", "batas_minimum": "angka wajib", "harga_saat_ini": "angka wajib"}`,
+		PermissionsAny: []string{"manage_master_bahan"},
+		Route:          "POST /api/bahan",
+		PrepareTulis:   prepareTambahBahan,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Bahan '%v' berhasil ditambahkan!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_bahan",
+		Jenis:          "tulis",
+		Label:          "Ubah data master bahan",
+		Deskripsi:      "Mengubah data master bahan baku (nama, satuan, batas minimum, harga).",
+		ParamSchema:    `{"bahan": "nama bahan wajib", "nama_baru": "opsional", "satuan": "opsional", "batas_minimum": "angka opsional", "harga_saat_ini": "angka opsional"}`,
+		PermissionsAny: []string{"manage_master_bahan"},
+		Route:          "PUT /api/bahan/:id",
+		PrepareTulis:   prepareUbahBahan,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Data bahan '%v' berhasil diperbarui!", meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_tambah_satuan",
+		Jenis:          "tulis",
+		Label:          "Tambah satuan konversi bahan",
+		Deskripsi:      "Menambah satuan konversi baru untuk sebuah bahan. Wajib: bahan, nama_satuan, nilai_konversi.",
+		ParamSchema:    `{"bahan": "nama bahan wajib", "nama_satuan": "wajib", "nilai_konversi": "angka > 0 wajib"}`,
+		PermissionsAny: []string{"manage_master_bahan"},
+		Route:          "POST /api/satuan",
+		PrepareTulis:   prepareTambahSatuan,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Satuan konversi '%v' untuk %v berhasil ditambahkan!", meta["satuan"], meta["bahan"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_pulihkan_sampah",
+		Jenis:          "tulis",
+		Label:          "Pulihkan data dari tong sampah",
+		Deskripsi:      "Memulihkan data terhapus dari tong sampah (toko, barang, bahan, resep, atau komposit).",
+		ParamSchema:    `{"type": "toko|barang|bahan|resep|komposit wajib", "id": "angka opsional", "nama": "string opsional"}`,
+		PermissionsAny: []string{"manage_sampah"},
+		Route:          "PUT /api/sampah/:type/:id",
+		PrepareTulis:   preparePulihkanSampah,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Data %v '%v' berhasil dipulihkan dari tong sampah!", meta["type"], meta["nama"])
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_snapshot_aset",
+		Jenis:          "tulis",
+		Label:          "Simpan snapshot aset",
+		Deskripsi:      "Mengunci snapshot nilai aset pada tanggal tertentu. Wajib: bulan (YYYY-MM-DD).",
+		ParamSchema:    `{"bulan": "YYYY-MM-DD wajib"}`,
+		PermissionsAny: []string{"view_analisis_aset"},
+		Route:          "POST /api/aset/snapshot",
+		PrepareTulis:   prepareSnapshotAset,
+		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
+			return fmt.Sprintf("✅ Snapshot aset untuk %s berhasil dikunci!", FormatTanggalIndo(fmt.Sprintf("%v", meta["bulan"])))
 		},
 	})
 }
