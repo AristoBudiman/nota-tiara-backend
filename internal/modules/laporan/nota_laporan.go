@@ -1,6 +1,8 @@
-package main
+package laporan
 
 import (
+	"backend/internal/database"
+	"backend/internal/shared"
 	"backend/models"
 	"fmt"
 	"sort"
@@ -28,7 +30,7 @@ func GetCatatanBesar(c *fiber.Ctx) error {
 	tanggal := c.Query("tanggal")
 
 	if tanggal == "" {
-		tanggal = wib().Format("2006-01-02")
+		tanggal = shared.Wib().Format("2006-01-02")
 	}
 
 	// Filter dinamis: Jika siklus kosong (misal hari Minggu), HANYA cari toko harian
@@ -119,7 +121,7 @@ func GetCatatanBesar(c *fiber.Ctx) error {
 	`, kirimDateExpr, returDateExpr, kirimDateExpr, returDateExpr, siklusFilter)
 
 	// Melempar 5 parameter tanggal
-	err := DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
+	err := database.DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
 
 	if err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -155,7 +157,7 @@ func GetRangkuman(c *fiber.Ctx) error {
 
 	// 1. AMBIL SEMUA TOKO
 	var semuaToko []models.Toko
-	DB.Unscoped().Find(&semuaToko)
+	database.DB.Unscoped().Find(&semuaToko)
 
 	rekapMap := make(map[uint]*models.RekapToko)
 	for _, t := range semuaToko {
@@ -229,7 +231,7 @@ func GetRangkuman(c *fiber.Ctx) error {
 		GROUP BY toko_id
 	`, kirimDateExpr, returDateExpr)
 
-	DB.Raw(queryToko, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate).Scan(&rawResults)
+	database.DB.Raw(queryToko, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate).Scan(&rawResults)
 
 	var totalKirim, totalRetur, totalDiskon float64
 
@@ -296,7 +298,7 @@ func GetRangkuman(c *fiber.Ctx) error {
 		GROUP BY nota_details.barang_id
 	`, kirimDateExpr, kirimDateExpr, returDateExpr, returDateExpr, kirimDateExpr, kirimDateExpr, returDateExpr, returDateExpr)
 
-	DB.Raw(queryBarang, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate).Scan(&rawBarang)
+	database.DB.Raw(queryBarang, startDate, endDate, startDate, endDate, startDate, endDate, startDate, endDate).Scan(&rawBarang)
 
 	var perBarang []models.RekapBarang
 	for _, b := range rawBarang {
@@ -419,7 +421,7 @@ func GetRangkumanPerToko(c *fiber.Ctx) error {
 		GROUP BY nota_details.barang_id
 	`, kirimDateExpr, kirimDateExpr, returDateExpr, returDateExpr, kirimDateExpr, kirimDateExpr, returDateExpr, returDateExpr)
 
-	DB.Raw(query, start, end, start, end, start, end, start, end, tokoID).Scan(&hasil)
+	database.DB.Raw(query, start, end, start, end, start, end, start, end, tokoID).Scan(&hasil)
 
 	for i := range hasil {
 		hasil[i].TotalLaku = hasil[i].TotalKirim - hasil[i].TotalRetur
@@ -463,7 +465,7 @@ func GetRangkumanPesanan(c *fiber.Ctx) error {
 		TotalDiskon     float64 `json:"total_diskon"`
 	}
 	// LOGIKA SIMPLE: Semua omzet (dikurangi voucher) diakui penuh di hari H pengiriman
-	DB.Model(&models.NotaPesanan{}).
+	database.DB.Model(&models.NotaPesanan{}).
 		Where("tanggal_kirim >= ? AND tanggal_kirim <= ? AND status != 'DIBATALKAN'", start, end).
 		Select("COALESCE(SUM(total_bayar - total_voucher), 0) as total_pendapatan, COALESCE(SUM(total_voucher), 0) as total_diskon, COUNT(id) as total_pesanan").
 		Scan(&summary)
@@ -475,7 +477,7 @@ func GetRangkumanPesanan(c *fiber.Ctx) error {
 		Diskon     float64 `json:"diskon"`
 		TotalNota  int     `json:"total_nota"`
 	}
-	DB.Model(&models.NotaPesanan{}).
+	database.DB.Model(&models.NotaPesanan{}).
 		Where("tanggal_kirim >= ? AND tanggal_kirim <= ? AND status != 'DIBATALKAN'", start, end).
 		Select("nama_toko_snapshot as nama_titik, COALESCE(SUM(total_bayar - total_voucher), 0) as pendapatan, COALESCE(SUM(total_voucher), 0) as diskon, COUNT(id) as total_nota").
 		Group("nama_toko_snapshot").
@@ -489,7 +491,7 @@ func GetRangkumanPesanan(c *fiber.Ctx) error {
 		TotalQty    int     `json:"total_qty"`
 		TotalRupiah float64 `json:"total_rupiah"`
 	}
-	DB.Table("nota_pesanan_details").
+	database.DB.Table("nota_pesanan_details").
 		Select("nota_pesanans.nama_toko_snapshot as nama_titik, nota_pesanan_details.nama_barang_bebas as nama_barang, SUM(nota_pesanan_details.banyak) as total_qty, SUM(nota_pesanan_details.subtotal) as total_rupiah").
 		Joins("join nota_pesanans on nota_pesanans.id = nota_pesanan_details.nota_pesanan_id").
 		Where("nota_pesanans.tanggal_kirim >= ? AND nota_pesanans.tanggal_kirim <= ? AND nota_pesanans.status != 'DIBATALKAN'", start, end).

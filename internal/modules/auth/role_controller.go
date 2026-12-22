@@ -1,6 +1,7 @@
-package main
+package auth
 
 import (
+	"backend/internal/database"
 	"backend/models"
 
 	"github.com/gofiber/fiber/v2"
@@ -10,7 +11,7 @@ import (
 func GetRoles(c *fiber.Ctx) error {
 	var roles []models.Role
 	// Preload permissions
-	if err := DB.Preload("Permissions").Find(&roles).Error; err != nil {
+	if err := database.DB.Preload("Permissions").Find(&roles).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(roles)
@@ -19,7 +20,7 @@ func GetRoles(c *fiber.Ctx) error {
 // GetPermissions godoc
 func GetPermissions(c *fiber.Ctx) error {
 	var permissions []models.Permission
-	if err := DB.Find(&permissions).Error; err != nil {
+	if err := database.DB.Find(&permissions).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(permissions)
@@ -43,7 +44,7 @@ func CreateRole(c *fiber.Ctx) error {
 
 	var perms []models.Permission
 	if len(input.PermissionIds) > 0 {
-		DB.Where("id IN ?", input.PermissionIds).Find(&perms)
+		database.DB.Where("id IN ?", input.PermissionIds).Find(&perms)
 	}
 
 	role := models.Role{
@@ -52,7 +53,7 @@ func CreateRole(c *fiber.Ctx) error {
 		Permissions: perms,
 	}
 
-	if err := DB.Create(&role).Error; err != nil {
+	if err := database.DB.Create(&role).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal membuat role: " + err.Error()})
 	}
 
@@ -64,7 +65,7 @@ func UpdateRole(c *fiber.Ctx) error {
 	id := c.Params("id")
 
 	var role models.Role
-	if err := DB.First(&role, id).Error; err != nil {
+	if err := database.DB.First(&role, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Role tidak ditemukan"})
 	}
 
@@ -86,16 +87,16 @@ func UpdateRole(c *fiber.Ctx) error {
 	role.Deskripsi = input.Deskripsi
 
 	// Update data role
-	if err := DB.Save(&role).Error; err != nil {
+	if err := database.DB.Save(&role).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal memperbarui role: " + err.Error()})
 	}
 
 	// Update permissions via Association (replace)
 	var perms []models.Permission
 	if len(input.PermissionIds) > 0 {
-		DB.Where("id IN ?", input.PermissionIds).Find(&perms)
+		database.DB.Where("id IN ?", input.PermissionIds).Find(&perms)
 	}
-	DB.Model(&role).Association("Permissions").Replace(perms)
+	database.DB.Model(&role).Association("Permissions").Replace(perms)
 
 	return c.JSON(fiber.Map{"message": "Role berhasil diperbarui!"})
 }
@@ -105,7 +106,7 @@ func DeleteRole(c *fiber.Ctx) error {
 	id := c.Params("id")
 
 	var role models.Role
-	if err := DB.First(&role, id).Error; err != nil {
+	if err := database.DB.First(&role, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Role tidak ditemukan"})
 	}
 
@@ -115,16 +116,16 @@ func DeleteRole(c *fiber.Ctx) error {
 
 	// Cek apakah ada admin yang masih memakai role ini
 	var count int64
-	DB.Model(&models.Admin{}).Where("role_id = ?", role.ID).Count(&count)
+	database.DB.Model(&models.Admin{}).Where("role_id = ?", role.ID).Count(&count)
 	if count > 0 {
 		return c.Status(400).JSON(fiber.Map{"error": "Tidak bisa menghapus role. Ada akun yang masih menggunakan role ini."})
 	}
 
 	// Hapus relasi many2many terlebih dahulu
-	DB.Model(&role).Association("Permissions").Clear()
+	database.DB.Model(&role).Association("Permissions").Clear()
 
 	// Hapus role
-	if err := DB.Delete(&role).Error; err != nil {
+	if err := database.DB.Delete(&role).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal menghapus role: " + err.Error()})
 	}
 

@@ -1,6 +1,7 @@
-package main
+package export
 
 import (
+	"backend/internal/database"
 	"fmt"
 	"sort"
 	"strings"
@@ -38,7 +39,7 @@ func ExportSkripsi(c *fiber.Ctx) error {
 		NamaBarang string
 	}
 	var allBarangs []BarangItem
-	if err := DB.Raw("SELECT id, nama_barang FROM barangs ORDER BY id ASC").Scan(&allBarangs).Error; err != nil {
+	if err := database.DB.Raw("SELECT id, nama_barang FROM barangs ORDER BY id ASC").Scan(&allBarangs).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 
@@ -139,7 +140,7 @@ func ExportSkripsi(c *fiber.Ctx) error {
 		`, kirimDateExpr, returDateExpr, kirimDateExpr, returDateExpr, siklusFilter)
 
 		var results []CatatanBesarResult
-		err := DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
+		err := database.DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
 		if err != nil {
 			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 		}

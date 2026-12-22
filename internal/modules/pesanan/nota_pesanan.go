@@ -1,6 +1,8 @@
-package main
+package pesanan
 
 import (
+	"backend/internal/database"
+	"backend/internal/shared"
 	"backend/models"
 	"fmt"
 	"strconv"
@@ -34,7 +36,7 @@ func GetNextNotaPesananNumber(c *fiber.Ctx) error {
 	}
 
 	var poTerakhir models.NotaPesanan
-	query := DB.Unscoped().Order("id desc")
+	query := database.DB.Unscoped().Order("id desc")
 
 	if tokoID == "0" {
 		query.Where("toko_id IS NULL").First(&poTerakhir)
@@ -55,9 +57,9 @@ func GetNextNotaPesananNumber(c *fiber.Ctx) error {
 		// Fallback jika belum ada nota sama sekali
 		var count int64
 		if tokoID == "0" {
-			DB.Unscoped().Model(&models.NotaPesanan{}).Where("toko_id IS NULL").Count(&count)
+			database.DB.Unscoped().Model(&models.NotaPesanan{}).Where("toko_id IS NULL").Count(&count)
 		} else {
-			DB.Unscoped().Model(&models.NotaPesanan{}).Where("toko_id = ?", tokoID).Count(&count)
+			database.DB.Unscoped().Model(&models.NotaPesanan{}).Where("toko_id = ?", tokoID).Count(&count)
 		}
 		nextUrutan = int(count) + 1
 	}
@@ -130,7 +132,7 @@ func CreateNotaPesanan(c *fiber.Ctx) error {
 	namaTokoSnapshot := "PABRIK"
 	if input.JenisPengambilan == "MITRA" && input.TokoID != nil {
 		var toko models.Toko
-		if err := DB.First(&toko, *input.TokoID).Error; err == nil {
+		if err := database.DB.First(&toko, *input.TokoID).Error; err == nil {
 			namaTokoSnapshot = toko.NamaToko
 		}
 	}
@@ -191,7 +193,7 @@ func CreateNotaPesanan(c *fiber.Ctx) error {
 	pesanan.TotalVoucher = input.TotalVoucher
 	pesanan.SisaTagihan = totalBayar + input.Ongkir - input.UangMuka - input.TotalVoucher
 
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 	if err := tx.Create(&pesanan).Error; err != nil {
 		tx.Rollback()
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -208,7 +210,7 @@ func CreateNotaPesanan(c *fiber.Ctx) error {
 		// 1. Catat DP Jika Ada
 		if pesanan.UangMuka > 0 {
 			tx.Create(&models.TransaksiKas{
-				Tanggal:    wib(),
+				Tanggal:    shared.Wib(),
 				Kategori:   "PESANAN",
 				Jenis:      "MASUK",
 				Nominal:    pesanan.UangMuka,
@@ -216,13 +218,13 @@ func CreateNotaPesanan(c *fiber.Ctx) error {
 				NoNotaRef:  pesanan.NoNota,
 				CreatedBy:  adminID,
 			})
-			TambahSaldoKas(tx, pesanan.UangMuka)
+			shared.TambahSaldoKas(tx, pesanan.UangMuka)
 		}
 
 		// 2. Catat Pelunasan Sisa PO jika langsung dilunasi
 		if pesanan.IsLunas && pesanan.SisaTagihan > 0 {
 			tx.Create(&models.TransaksiKas{
-				Tanggal:    wib(),
+				Tanggal:    shared.Wib(),
 				Kategori:   "PESANAN",
 				Jenis:      "MASUK",
 				Nominal:    pesanan.SisaTagihan,
@@ -230,7 +232,7 @@ func CreateNotaPesanan(c *fiber.Ctx) error {
 				NoNotaRef:  pesanan.NoNota,
 				CreatedBy:  adminID,
 			})
-			TambahSaldoKas(tx, pesanan.SisaTagihan)
+			shared.TambahSaldoKas(tx, pesanan.SisaTagihan)
 		}
 	}
 
@@ -302,14 +304,14 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 	// --- MULAI BLOK REFUND STOK (TAMBAHKAN INI) ---
 	var detailLama []models.NotaPesananDetail
 	// Tarik data detail lama beserta kemasannya
-	DB.Preload("KemasanDetail").Preload("KompositDetail.ResepKomposit.Details").Where("nota_pesanan_id = ?", id).Find(&detailLama)
+	database.DB.Preload("KemasanDetail").Preload("KompositDetail.ResepKomposit.Details").Where("nota_pesanan_id = ?", id).Find(&detailLama)
 
 	for _, d := range detailLama {
 		// Jika statusnya sudah pernah dipotong oleh Tutup Buku, kembalikan stoknya dulu
 		if d.IsKemasanTerpotong {
 			for _, k := range d.KemasanDetail {
 				totalBalik := float64(d.Banyak) * k.Kebutuhan
-				DB.Model(&models.Bahan{}).Where("id = ?", k.BahanID).
+				database.DB.Model(&models.Bahan{}).Where("id = ?", k.BahanID).
 					Update("stok", gorm.Expr("stok + ?", totalBalik))
 			}
 		}
@@ -324,7 +326,7 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 				if totalRasio > 0 {
 					for _, detail := range k.ResepKomposit.Details {
 						gramasiKembali := (detail.Rasio / totalRasio) * totalBalikKomposit
-						DB.Model(&models.Bahan{}).Where("id = ?", detail.BahanID).
+						database.DB.Model(&models.Bahan{}).Where("id = ?", detail.BahanID).
 							Update("stok", gorm.Expr("stok + ?", gramasiKembali))
 					}
 				}
@@ -333,11 +335,11 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 	}
 
 	// 1. HAPUS KEMASAN DULU (ANAKNYA) AGAR TIDAK DIBLOKIR FOREIGN KEY
-	DB.Exec("DELETE FROM nota_pesanan_detail_kemasans WHERE nota_pesanan_detail_id IN (SELECT id FROM nota_pesanan_details WHERE nota_pesanan_id = ?)", id)
-	DB.Exec("DELETE FROM nota_pesanan_detail_komposits WHERE nota_pesanan_detail_id IN (SELECT id FROM nota_pesanan_details WHERE nota_pesanan_id = ?)", id)
+	database.DB.Exec("DELETE FROM nota_pesanan_detail_kemasans WHERE nota_pesanan_detail_id IN (SELECT id FROM nota_pesanan_details WHERE nota_pesanan_id = ?)", id)
+	database.DB.Exec("DELETE FROM nota_pesanan_detail_komposits WHERE nota_pesanan_detail_id IN (SELECT id FROM nota_pesanan_details WHERE nota_pesanan_id = ?)", id)
 
 	// 2. BARU HAPUS DETAIL LAMA (INDUKNYA)
-	DB.Where("nota_pesanan_id = ?", id).Delete(&models.NotaPesananDetail{})
+	database.DB.Where("nota_pesanan_id = ?", id).Delete(&models.NotaPesananDetail{})
 
 	var totalBayar float64
 	var newDetails []models.NotaPesananDetail
@@ -379,13 +381,13 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 		})
 	}
 
-	DB.Create(&newDetails)
+	database.DB.Create(&newDetails)
 
 	// Update Header
 	namaTokoSnap := "PABRIK"
 	if input.JenisPengambilan == "MITRA" && input.TokoID != nil {
 		var t models.Toko
-		DB.First(&t, *input.TokoID)
+		database.DB.First(&t, *input.TokoID)
 		namaTokoSnap = t.NamaToko
 	}
 
@@ -397,7 +399,7 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 		if input.TanggalLunas != "" {
 			tParsed, err := time.Parse("2006-01-02", input.TanggalLunas)
 			if err == nil {
-				sekarang := wib()
+				sekarang := shared.Wib()
 				if tParsed.Format("2006-01-02") == sekarang.Format("2006-01-02") {
 					tParsed = sekarang
 				} else {
@@ -407,14 +409,14 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 			}
 		}
 		if tglLunas == nil {
-			skrg := wib()
+			skrg := shared.Wib()
 			tglLunas = &skrg
 		}
 	} else {
 		tglLunas = nil
 	}
 
-	DB.Model(&models.NotaPesanan{}).Where("id = ?", id).Updates(map[string]interface{}{
+	database.DB.Model(&models.NotaPesanan{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"nama_pemesan":       input.NamaPemesan,
 		"tanggal_kirim":      tgl,
 		"jenis_pengambilan":  input.JenisPengambilan,
@@ -435,65 +437,65 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 	// FULL SYNC KAS: UPDATE PO
 	// ==========================================
 	var settingKas models.PengaturanSistem
-	DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&settingKas)
+	database.DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&settingKas)
 
 	if settingKas.Value == "true" {
 		var poLama models.NotaPesanan
-		DB.First(&poLama, id)
+		database.DB.First(&poLama, id)
 		adminID := c.Locals("admin_id").(uint)
 
 		// Tentukan tanggal kas: jika lunas gunakan tglLunas, jika tidak wib()
-		tglKas := wib()
+		tglKas := shared.Wib()
 		if tglLunas != nil {
 			tglKas = *tglLunas
 		}
 
 		// 1. SINKRONISASI DP PESANAN
 		var kasDP models.TransaksiKas
-		errDP := DB.Where("no_nota_ref = ? AND keterangan LIKE 'DP Pesanan%'", poLama.NoNota).First(&kasDP).Error
+		errDP := database.DB.Where("no_nota_ref = ? AND keterangan LIKE 'DP Pesanan%'", poLama.NoNota).First(&kasDP).Error
 
 		if input.UangMuka > 0 {
 			ketDP := fmt.Sprintf("DP Pesanan - %s (Pemesan: %s)", poLama.NoNota, input.NamaPemesan)
 
 			if errDP == nil {
 				selisih := input.UangMuka - kasDP.Nominal
-				DB.Model(&kasDP).Updates(map[string]interface{}{"nominal": input.UangMuka, "keterangan": ketDP, "tanggal": tglKas})
-				TambahSaldoKas(DB, selisih)
+				database.DB.Model(&kasDP).Updates(map[string]interface{}{"nominal": input.UangMuka, "keterangan": ketDP, "tanggal": tglKas})
+				shared.TambahSaldoKas(database.DB, selisih)
 			} else {
-				DB.Create(&models.TransaksiKas{
+				database.DB.Create(&models.TransaksiKas{
 					Tanggal: tglKas, Kategori: "PESANAN", Jenis: "MASUK",
 					Nominal: input.UangMuka, Keterangan: ketDP, NoNotaRef: poLama.NoNota, CreatedBy: adminID,
 				})
-				TambahSaldoKas(DB, input.UangMuka)
+				shared.TambahSaldoKas(database.DB, input.UangMuka)
 			}
 		} else { // Jika DP di-nol-kan, hapus kas DP
 			if errDP == nil {
-				DB.Unscoped().Delete(&kasDP)
-				KurangiSaldoKas(DB, kasDP.Nominal)
+				database.DB.Unscoped().Delete(&kasDP)
+				shared.KurangiSaldoKas(database.DB, kasDP.Nominal)
 			}
 		}
 
 		// 2. SINKRONISASI PELUNASAN SISA TAGIHAN
 		var kasSisa models.TransaksiKas
-		errSisa := DB.Where("no_nota_ref = ? AND keterangan LIKE 'Pelunasan Sisa PO%'", poLama.NoNota).First(&kasSisa).Error
+		errSisa := database.DB.Where("no_nota_ref = ? AND keterangan LIKE 'Pelunasan Sisa PO%'", poLama.NoNota).First(&kasSisa).Error
 
 		if input.IsLunas && sisaTagihan > 0 {
 			ketSisa := fmt.Sprintf("Pelunasan Sisa PO - %s (Pemesan: %s)", poLama.NoNota, input.NamaPemesan)
 			if errSisa == nil {
 				selisihSisa := sisaTagihan - kasSisa.Nominal
-				DB.Model(&kasSisa).Updates(map[string]interface{}{"nominal": sisaTagihan, "keterangan": ketSisa, "tanggal": tglKas})
-				TambahSaldoKas(DB, selisihSisa)
+				database.DB.Model(&kasSisa).Updates(map[string]interface{}{"nominal": sisaTagihan, "keterangan": ketSisa, "tanggal": tglKas})
+				shared.TambahSaldoKas(database.DB, selisihSisa)
 			} else {
-				DB.Create(&models.TransaksiKas{
+				database.DB.Create(&models.TransaksiKas{
 					Tanggal: tglKas, Kategori: "PESANAN", Jenis: "MASUK",
 					Nominal: sisaTagihan, Keterangan: ketSisa, NoNotaRef: poLama.NoNota, CreatedBy: adminID,
 				})
-				TambahSaldoKas(DB, sisaTagihan)
+				shared.TambahSaldoKas(database.DB, sisaTagihan)
 			}
 		} else { // Jika Batal Lunas (atau Sisa Tagihan jadi 0), hapus kas pelunasan
 			if errSisa == nil {
-				DB.Unscoped().Delete(&kasSisa)
-				KurangiSaldoKas(DB, kasSisa.Nominal)
+				database.DB.Unscoped().Delete(&kasSisa)
+				shared.KurangiSaldoKas(database.DB, kasSisa.Nominal)
 			}
 		}
 	}
@@ -516,7 +518,7 @@ func UpdateNotaPesanan(c *fiber.Ctx) error {
 // @Router /api/pesanan/{id}/batal [put]
 func BatalkanPesanan(c *fiber.Ctx) error {
 	id := c.Params("id")
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 
 	var pesanan models.NotaPesanan
 	if err := tx.First(&pesanan, id).Error; err != nil {
@@ -576,7 +578,7 @@ func BatalkanPesanan(c *fiber.Ctx) error {
 	var kasList []models.TransaksiKas
 	tx.Where("no_nota_ref = ?", pesanan.NoNota).Find(&kasList)
 	for _, k := range kasList {
-		KurangiSaldoKas(tx, k.Nominal)
+		shared.KurangiSaldoKas(tx, k.Nominal)
 	}
 	tx.Unscoped().Where("no_nota_ref = ?", pesanan.NoNota).Delete(&models.TransaksiKas{})
 
@@ -599,7 +601,7 @@ func BatalkanPesanan(c *fiber.Ctx) error {
 // @Router /api/pesanan/{id}/pulihkan [put]
 func PulihkanPesanan(c *fiber.Ctx) error {
 	id := c.Params("id")
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 
 	var pesanan models.NotaPesanan
 	if err := tx.First(&pesanan, id).Error; err != nil {
@@ -622,7 +624,7 @@ func PulihkanPesanan(c *fiber.Ctx) error {
 
 		if pesanan.UangMuka > 0 {
 			tx.Create(&models.TransaksiKas{
-				Tanggal:    wib(),
+				Tanggal:    shared.Wib(),
 				Kategori:   "PESANAN",
 				Jenis:      "MASUK",
 				Nominal:    pesanan.UangMuka,
@@ -630,12 +632,12 @@ func PulihkanPesanan(c *fiber.Ctx) error {
 				NoNotaRef:  pesanan.NoNota,
 				CreatedBy:  adminID,
 			})
-			TambahSaldoKas(tx, pesanan.UangMuka)
+			shared.TambahSaldoKas(tx, pesanan.UangMuka)
 		}
 
 		if pesanan.IsLunas && pesanan.SisaTagihan > 0 {
 			tx.Create(&models.TransaksiKas{
-				Tanggal:    wib(),
+				Tanggal:    shared.Wib(),
 				Kategori:   "PESANAN",
 				Jenis:      "MASUK",
 				Nominal:    pesanan.SisaTagihan,
@@ -643,7 +645,7 @@ func PulihkanPesanan(c *fiber.Ctx) error {
 				NoNotaRef:  pesanan.NoNota,
 				CreatedBy:  adminID,
 			})
-			TambahSaldoKas(tx, pesanan.SisaTagihan)
+			shared.TambahSaldoKas(tx, pesanan.SisaTagihan)
 		}
 	}
 
@@ -669,7 +671,7 @@ func GetRiwayatPesanan(c *fiber.Ctx) error {
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
 
-	query := DB.Preload("Toko").Preload("Details").Order("id desc")
+	query := database.DB.Preload("Toko").Preload("Details").Order("id desc")
 
 	if startDate != "" && endDate != "" {
 		query = query.Where("tanggal_kirim >= ? AND tanggal_kirim <= ?", startDate+" 00:00:00", endDate+" 23:59:59")
@@ -699,7 +701,7 @@ func GetNotaPesananByID(c *fiber.Ctx) error {
 	var pesanan models.NotaPesanan
 
 	// UBAH BARIS INI AGAR GOLANG MENGIRIM DATA KEMASAN DAN KOMPOSIT SAAT DI-EDIT:
-	if err := DB.Preload("Toko").Preload("Details").Preload("Details.Barang").Preload("Details.KemasanDetail").Preload("Details.KompositDetail.ResepKomposit").First(&pesanan, id).Error; err != nil {
+	if err := database.DB.Preload("Toko").Preload("Details").Preload("Details.Barang").Preload("Details.KemasanDetail").Preload("Details.KompositDetail.ResepKomposit").First(&pesanan, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Pesanan tidak ditemukan"})
 	}
 
@@ -729,7 +731,7 @@ func GetCatatanPesanan(c *fiber.Ctx) error {
 	}
 
 	// Query rekap berdasarkan hari H pengiriman pesanan
-	err := DB.Table("nota_pesanan_details").
+	err := database.DB.Table("nota_pesanan_details").
 		Select("nota_pesanan_details.nama_barang_bebas, nota_pesanans.nama_toko_snapshot, nota_pesanans.jenis_pengambilan, SUM(nota_pesanan_details.banyak) as total_banyak, SUM(nota_pesanan_details.subtotal) as total_rupiah"). // <--- BARU: Tarik Subtotal
 		Joins("join nota_pesanans on nota_pesanans.id = nota_pesanan_details.nota_pesanan_id").
 		Where("DATE(nota_pesanans.tanggal_kirim) = ?", tgl).

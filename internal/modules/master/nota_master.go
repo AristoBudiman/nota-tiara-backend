@@ -1,6 +1,7 @@
-package main
+package master
 
 import (
+	"backend/internal/database"
 	"backend/models"
 	"strconv"
 
@@ -19,7 +20,7 @@ import (
 func GetProfilTiara(c *fiber.Ctx) error {
 	var profil models.ProfilTiara
 	// Ambil data profil pertama yang ada di database
-	if err := DB.First(&profil).Error; err != nil {
+	if err := database.DB.First(&profil).Error; err != nil {
 		// Jika belum ada data di DB, kirim data default agar tidak error
 		return c.JSON(models.ProfilTiara{
 			Nama:   "TIARA NOTA",
@@ -43,7 +44,7 @@ func GetProfilTiara(c *fiber.Ctx) error {
 // @Router /api/barangs [get]
 func GetBarangs(c *fiber.Ctx) error {
 	var barangs []models.Barang
-	if err := DB.Preload("Resep").Preload("Kemasan.Bahan").Preload("Komposit.ResepKomposit.Details").Order("urutan asc, id asc").Find(&barangs).Error; err != nil {
+	if err := database.DB.Preload("Resep").Preload("Kemasan.Bahan").Preload("Komposit.ResepKomposit.Details").Order("urutan asc, id asc").Find(&barangs).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(barangs)
@@ -72,7 +73,7 @@ func UpdateUrutanBarang(c *fiber.Ctx) error {
 
 	// Loop dan update urutan setiap barang di database
 	for _, item := range input {
-		DB.Model(&models.Barang{}).Where("id = ?", item.ID).Update("urutan", item.Urutan)
+		database.DB.Model(&models.Barang{}).Where("id = ?", item.ID).Update("urutan", item.Urutan)
 	}
 
 	return c.JSON(fiber.Map{"message": "Urutan barang berhasil diperbarui!"})
@@ -113,7 +114,7 @@ func CreateBarang(c *fiber.Ctx) error {
 	}
 
 	var maxUrutan int
-	DB.Model(&models.Barang{}).Select("COALESCE(MAX(urutan), 0)").Row().Scan(&maxUrutan)
+	database.DB.Model(&models.Barang{}).Select("COALESCE(MAX(urutan), 0)").Row().Scan(&maxUrutan)
 
 	barang := models.Barang{
 		NamaBarang:      input.NamaBarang,
@@ -142,10 +143,10 @@ func CreateBarang(c *fiber.Ctx) error {
 		})
 	}
 	if len(newKomposit) > 0 {
-		DB.Create(&newKomposit)
+		database.DB.Create(&newKomposit)
 	}
 
-	if err := DB.Create(&barang).Error; err != nil {
+	if err := database.DB.Create(&barang).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 
@@ -190,12 +191,12 @@ func UpdateBarang(c *fiber.Ctx) error {
 	}
 
 	var barang models.Barang
-	if err := DB.First(&barang, id).Error; err != nil {
+	if err := database.DB.First(&barang, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Barang tidak ditemukan"})
 	}
 
-	DB.Where("barang_id = ?", id).Delete(&models.BarangKemasan{})
-	DB.Where("barang_id = ?", id).Delete(&models.BarangKomposit{})
+	database.DB.Where("barang_id = ?", id).Delete(&models.BarangKemasan{})
+	database.DB.Where("barang_id = ?", id).Delete(&models.BarangKomposit{})
 
 	var newKemasan []models.BarangKemasan
 	parsedID, _ := strconv.Atoi(id)
@@ -207,7 +208,7 @@ func UpdateBarang(c *fiber.Ctx) error {
 		})
 	}
 	if len(newKemasan) > 0 {
-		DB.Create(&newKemasan)
+		database.DB.Create(&newKemasan)
 	}
 
 	// LOGIKA INSERT KOMPOSIT (Taruh di CreateBarang & UpdateBarang)
@@ -220,10 +221,10 @@ func UpdateBarang(c *fiber.Ctx) error {
 		})
 	}
 	if len(newKomposit) > 0 {
-		DB.Create(&newKomposit)
+		database.DB.Create(&newKomposit)
 	}
 
-	DB.Model(&barang).Updates(map[string]interface{}{
+	database.DB.Model(&barang).Updates(map[string]interface{}{
 		"nama_barang":      input.NamaBarang,
 		"harga_default":    input.HargaDefault,
 		"resep_id":         input.ResepID,
@@ -248,7 +249,7 @@ func UpdateBarang(c *fiber.Ctx) error {
 // @Router /api/barangs/{id} [delete]
 func DeleteBarang(c *fiber.Ctx) error {
 	id := c.Params("id")
-	if err := DB.Delete(&models.Barang{}, id).Error; err != nil {
+	if err := database.DB.Delete(&models.Barang{}, id).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Barang berhasil dihapus"})
@@ -268,7 +269,7 @@ func DeleteBarang(c *fiber.Ctx) error {
 // @Router /api/tokos [get]
 func GetTokos(c *fiber.Ctx) error {
 	var tokos []models.Toko
-	if err := DB.Find(&tokos).Error; err != nil {
+	if err := database.DB.Find(&tokos).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(tokos)
@@ -291,7 +292,7 @@ func CreateToko(c *fiber.Ctx) error {
 	if err := c.BodyParser(&input); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
 	}
-	if err := DB.Create(&input).Error; err != nil {
+	if err := database.DB.Create(&input).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(input)
@@ -319,11 +320,11 @@ func UpdateToko(c *fiber.Ctx) error {
 	}
 
 	var toko models.Toko
-	if err := DB.First(&toko, id).Error; err != nil {
+	if err := database.DB.First(&toko, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Toko tidak ditemukan"})
 	}
 
-	DB.Model(&toko).Updates(map[string]interface{}{
+	database.DB.Model(&toko).Updates(map[string]interface{}{
 		"nama_toko":           input.NamaToko,
 		"no_telp":             input.NoTelp,
 		"alamat":              input.Alamat,
@@ -350,7 +351,7 @@ func UpdateToko(c *fiber.Ctx) error {
 // @Router /api/tokos/{id} [delete]
 func DeleteToko(c *fiber.Ctx) error {
 	id := c.Params("id")
-	if err := DB.Delete(&models.Toko{}, id).Error; err != nil {
+	if err := database.DB.Delete(&models.Toko{}, id).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Toko berhasil dihapus"})
@@ -374,11 +375,11 @@ func GetTrash(c *fiber.Ctx) error {
 	var resepTerhapus []models.Resep
 	var kompositTerhapus []models.ResepKomposit
 
-	DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&tokoTerhapus)
-	DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&barangTerhapus)
-	DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&bahanTerhapus)
-	DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&resepTerhapus)
-	DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&kompositTerhapus)
+	database.DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&tokoTerhapus)
+	database.DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&barangTerhapus)
+	database.DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&bahanTerhapus)
+	database.DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&resepTerhapus)
+	database.DB.Unscoped().Where("deleted_at IS NOT NULL").Find(&kompositTerhapus)
 
 	return c.JSON(fiber.Map{
 		"tokos":     tokoTerhapus,
@@ -407,15 +408,15 @@ func RestoreData(c *fiber.Ctx) error {
 
 	switch jenis {
 	case "toko":
-		DB.Unscoped().Model(&models.Toko{}).Where("id = ?", id).Update("deleted_at", nil)
+		database.DB.Unscoped().Model(&models.Toko{}).Where("id = ?", id).Update("deleted_at", nil)
 	case "barang":
-		DB.Unscoped().Model(&models.Barang{}).Where("id = ?", id).Update("deleted_at", nil)
+		database.DB.Unscoped().Model(&models.Barang{}).Where("id = ?", id).Update("deleted_at", nil)
 	case "bahan":
-		DB.Unscoped().Model(&models.Bahan{}).Where("id = ?", id).Update("deleted_at", nil)
+		database.DB.Unscoped().Model(&models.Bahan{}).Where("id = ?", id).Update("deleted_at", nil)
 	case "resep":
-		DB.Unscoped().Model(&models.Resep{}).Where("id = ?", id).Update("deleted_at", nil)
+		database.DB.Unscoped().Model(&models.Resep{}).Where("id = ?", id).Update("deleted_at", nil)
 	case "komposit":
-		DB.Unscoped().Model(&models.ResepKomposit{}).Where("id = ?", id).Update("deleted_at", nil)
+		database.DB.Unscoped().Model(&models.ResepKomposit{}).Where("id = ?", id).Update("deleted_at", nil)
 	default:
 		return c.Status(400).JSON(fiber.Map{"error": "Jenis data tidak valid"})
 	}

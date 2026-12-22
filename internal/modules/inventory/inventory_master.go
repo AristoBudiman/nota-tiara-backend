@@ -1,6 +1,7 @@
-package main
+package inventory
 
 import (
+	"backend/internal/database"
 	"backend/models"
 	"strconv"
 
@@ -21,7 +22,7 @@ import (
 // @Router /api/bahan [get]
 func GetBahan(c *fiber.Ctx) error {
 	var bahan []models.Bahan
-	if err := DB.Order("urutan asc").Preload("KonversiSatuan").Find(&bahan).Error; err != nil {
+	if err := database.DB.Order("urutan asc").Preload("KonversiSatuan").Find(&bahan).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(bahan)
@@ -46,10 +47,10 @@ func CreateBahan(c *fiber.Ctx) error {
 	}
 
 	var maxUrutan int
-	DB.Model(&models.Bahan{}).Select("COALESCE(MAX(urutan), 0)").Row().Scan(&maxUrutan)
+	database.DB.Model(&models.Bahan{}).Select("COALESCE(MAX(urutan), 0)").Row().Scan(&maxUrutan)
 	input.Urutan = maxUrutan + 1
 
-	if err := DB.Create(&input).Error; err != nil {
+	if err := database.DB.Create(&input).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(input)
@@ -75,11 +76,11 @@ func UpdateBahan(c *fiber.Ctx) error {
 	}
 
 	var bahan models.Bahan
-	if err := DB.First(&bahan, id).Error; err != nil {
+	if err := database.DB.First(&bahan, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Bahan tidak ditemukan"})
 	}
 
-	DB.Model(&bahan).Updates(map[string]interface{}{
+	database.DB.Model(&bahan).Updates(map[string]interface{}{
 		"nama_bahan":      input.NamaBahan,
 		"satuan":          input.Satuan,
 		"batas_minimum":   input.BatasMinimum,
@@ -112,13 +113,13 @@ func UpdateSatuanTerpilihBahan(c *fiber.Ctx) error {
 	}
 
 	var bahan models.Bahan
-	if err := DB.First(&bahan, id).Error; err != nil {
+	if err := database.DB.First(&bahan, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Bahan tidak ditemukan"})
 	}
 
 	if input.SatuanTerpilih != "" {
 		var count int64
-		if err := DB.Model(&models.KonversiSatuan{}).
+		if err := database.DB.Model(&models.KonversiSatuan{}).
 			Where("bahan_id = ? AND nama_satuan = ?", bahan.ID, input.SatuanTerpilih).
 			Count(&count).Error; err != nil {
 			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -128,7 +129,7 @@ func UpdateSatuanTerpilihBahan(c *fiber.Ctx) error {
 		}
 	}
 
-	if err := DB.Model(&models.Bahan{}).Where("id = ?", id).Update("satuan_terpilih", input.SatuanTerpilih).Error; err != nil {
+	if err := database.DB.Model(&models.Bahan{}).Where("id = ?", id).Update("satuan_terpilih", input.SatuanTerpilih).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 
@@ -148,7 +149,7 @@ func UpdateSatuanTerpilihBahan(c *fiber.Ctx) error {
 // @Router /api/bahan/{id} [delete]
 func DeleteBahan(c *fiber.Ctx) error {
 	id := c.Params("id")
-	if err := DB.Delete(&models.Bahan{}, id).Error; err != nil {
+	if err := database.DB.Delete(&models.Bahan{}, id).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Bahan berhasil dihapus"})
@@ -178,7 +179,7 @@ func UpdateUrutanBahan(c *fiber.Ctx) error {
 
 	// Loop dan update urutan setiap bahan di database
 	for _, item := range input {
-		DB.Model(&models.Bahan{}).Where("id = ?", item.ID).Update("urutan", item.Urutan)
+		database.DB.Model(&models.Bahan{}).Where("id = ?", item.ID).Update("urutan", item.Urutan)
 	}
 
 	return c.JSON(fiber.Map{"message": "Urutan bahan berhasil diperbarui!"})
@@ -198,7 +199,7 @@ func UpdateUrutanBahan(c *fiber.Ctx) error {
 func GetResep(c *fiber.Ctx) error {
 	var resep []models.Resep
 	// Preload isi resep beserta nama bahan-bahannya
-	if err := DB.Preload("BahanDetail.Bahan").Find(&resep).Error; err != nil {
+	if err := database.DB.Preload("BahanDetail.Bahan").Find(&resep).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(resep)
@@ -241,7 +242,7 @@ func CreateResep(c *fiber.Ctx) error {
 		})
 	}
 
-	if err := DB.Create(&resep).Error; err != nil {
+	if err := database.DB.Create(&resep).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Resep berhasil dibuat!", "id": resep.ID})
@@ -274,7 +275,7 @@ func UpdateResep(c *fiber.Ctx) error {
 	}
 
 	// Hapus bahan-bahan lama
-	DB.Where("resep_id = ?", id).Delete(&models.ResepBahan{})
+	database.DB.Where("resep_id = ?", id).Delete(&models.ResepBahan{})
 
 	// Insert bahan-bahan baru
 	var newBahan []models.ResepBahan
@@ -286,10 +287,10 @@ func UpdateResep(c *fiber.Ctx) error {
 			Kebutuhan: b.Kebutuhan,
 		})
 	}
-	DB.Create(&newBahan)
+	database.DB.Create(&newBahan)
 
 	// Update Header Resep
-	DB.Model(&models.Resep{}).Where("id = ?", id).Updates(map[string]interface{}{
+	database.DB.Model(&models.Resep{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"nama_resep":     input.NamaResep,
 		"target_gramasi": input.TargetGramasi,
 	})
@@ -310,7 +311,7 @@ func UpdateResep(c *fiber.Ctx) error {
 func DeleteResep(c *fiber.Ctx) error {
 	id := c.Params("id")
 	// Soft delete resep, bahan detail akan terikat oleh relasi tapi resepnya hilang
-	if err := DB.Delete(&models.Resep{}, id).Error; err != nil {
+	if err := database.DB.Delete(&models.Resep{}, id).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Resep berhasil dihapus"})
@@ -321,7 +322,7 @@ func DeleteResep(c *fiber.Ctx) error {
 // ==========================================
 func GetKomposit(c *fiber.Ctx) error {
 	var komposit []models.ResepKomposit
-	if err := DB.Preload("Details.Bahan").Find(&komposit).Error; err != nil {
+	if err := database.DB.Preload("Details.Bahan").Find(&komposit).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(komposit)
@@ -342,7 +343,7 @@ func CreateKomposit(c *fiber.Ctx) error {
 	for _, d := range input.Details {
 		komposit.Details = append(komposit.Details, models.ResepKompositDetail{BahanID: d.BahanID, Rasio: d.Rasio})
 	}
-	if err := DB.Create(&komposit).Error; err != nil {
+	if err := database.DB.Create(&komposit).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Komposit berhasil dibuat!"})
@@ -360,21 +361,21 @@ func UpdateKomposit(c *fiber.Ctx) error {
 	if err := c.BodyParser(&input); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Format salah"})
 	}
-	DB.Where("resep_komposit_id = ?", id).Delete(&models.ResepKompositDetail{})
+	database.DB.Where("resep_komposit_id = ?", id).Delete(&models.ResepKompositDetail{})
 	var newDetails []models.ResepKompositDetail
 	parsedID, _ := strconv.Atoi(id)
 	for _, d := range input.Details {
 		newDetails = append(newDetails, models.ResepKompositDetail{ResepKompositID: uint(parsedID), BahanID: d.BahanID, Rasio: d.Rasio})
 	}
-	DB.Create(&newDetails)
-	DB.Model(&models.ResepKomposit{}).Where("id = ?", id).Update("nama_komposit", input.NamaKomposit)
+	database.DB.Create(&newDetails)
+	database.DB.Model(&models.ResepKomposit{}).Where("id = ?", id).Update("nama_komposit", input.NamaKomposit)
 	return c.JSON(fiber.Map{"message": "Diupdate!"})
 }
 
 func DeleteKomposit(c *fiber.Ctx) error {
 	id := c.Params("id")
 	// Karena struct ResepKomposit punya DeletedAt, ini otomatis SOFT DELETE!
-	DB.Delete(&models.ResepKomposit{}, id)
+	database.DB.Delete(&models.ResepKomposit{}, id)
 	return c.JSON(fiber.Map{"message": "Dihapus sementara"})
 }
 
@@ -386,7 +387,7 @@ func CreateKonversiSatuan(c *fiber.Ctx) error {
 	if err := c.BodyParser(&input); err != nil {
 		return c.Status(400).JSON(fiber.Map{"error": err.Error()})
 	}
-	if err := DB.Create(&input).Error; err != nil {
+	if err := database.DB.Create(&input).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Konversi satuan berhasil ditambahkan", "data": input})
@@ -394,7 +395,7 @@ func CreateKonversiSatuan(c *fiber.Ctx) error {
 
 func DeleteKonversiSatuan(c *fiber.Ctx) error {
 	id := c.Params("id")
-	if err := DB.Delete(&models.KonversiSatuan{}, id).Error; err != nil {
+	if err := database.DB.Delete(&models.KonversiSatuan{}, id).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 	return c.JSON(fiber.Map{"message": "Konversi satuan berhasil dihapus"})

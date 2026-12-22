@@ -6,7 +6,7 @@ RUN go mod download
 
 COPY . .
 
-RUN CGO_ENABLED=0 GOOS=linux go build -o tiara-api .
+RUN CGO_ENABLED=0 GOOS=linux go build -o tiara-api ./cmd/api
 
 FROM alpine:latest
 WORKDIR /app

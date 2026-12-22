@@ -1,6 +1,7 @@
-package main
+package auth
 
 import (
+	"backend/internal/database"
 	"fmt"
 	"time"
 
@@ -44,7 +45,7 @@ func CreateAdmin(c *fiber.Ctx) error {
 
 	// Cek apakah username sudah ada
 	var existingAdmin models.Admin
-	if err := DB.Where("username = ?", input.Username).First(&existingAdmin).Error; err == nil {
+	if err := database.DB.Where("username = ?", input.Username).First(&existingAdmin).Error; err == nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Username sudah digunakan"})
 	}
 
@@ -60,7 +61,7 @@ func CreateAdmin(c *fiber.Ctx) error {
 		RoleID:   input.RoleID,
 	}
 
-	if err := DB.Create(&admin).Error; err != nil {
+	if err := database.DB.Create(&admin).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal membuat akun: " + err.Error()})
 	}
 
@@ -92,7 +93,7 @@ func UpdateAdmin(c *fiber.Ctx) error {
 	}
 
 	var admin models.Admin
-	if err := DB.Preload("Role").First(&admin, id).Error; err != nil {
+	if err := database.DB.Preload("Role").First(&admin, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Akun tidak ditemukan"})
 	}
 
@@ -102,7 +103,7 @@ func UpdateAdmin(c *fiber.Ctx) error {
 
 	// Cek username bentrok (opsional tapi baik)
 	var existingAdmin models.Admin
-	if err := DB.Where("username = ? AND id != ?", input.Username, id).First(&existingAdmin).Error; err == nil {
+	if err := database.DB.Where("username = ? AND id != ?", input.Username, id).First(&existingAdmin).Error; err == nil {
 		return c.Status(400).JSON(fiber.Map{"error": "Username sudah digunakan akun lain"})
 	}
 
@@ -132,7 +133,7 @@ func UpdateAdmin(c *fiber.Ctx) error {
 		admin.Password = string(hashedPassword)
 	}
 
-	if err := DB.Save(&admin).Error; err != nil {
+	if err := database.DB.Save(&admin).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal memperbarui akun: " + err.Error()})
 	}
 
@@ -156,7 +157,7 @@ func DeleteAdmin(c *fiber.Ctx) error {
 	currentUserID := c.Locals("admin_id").(uint)
 	
 	var admin models.Admin
-	if err := DB.Preload("Role").First(&admin, id).Error; err != nil {
+	if err := database.DB.Preload("Role").First(&admin, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Akun tidak ditemukan"})
 	}
 
@@ -168,7 +169,7 @@ func DeleteAdmin(c *fiber.Ctx) error {
 		return c.Status(400).JSON(fiber.Map{"error": "Tidak bisa menghapus akun Anda sendiri!"})
 	}
 
-	if err := DB.Delete(&admin).Error; err != nil {
+	if err := database.DB.Delete(&admin).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal menghapus akun: " + err.Error()})
 	}
 
@@ -187,7 +188,7 @@ func DeleteAdmin(c *fiber.Ctx) error {
 func GetProfile(c *fiber.Ctx) error {
 	currentUserID := c.Locals("admin_id").(uint)
 	var admin models.Admin
-	if err := DB.Preload("Role").First(&admin, currentUserID).Error; err != nil {
+	if err := database.DB.Preload("Role").First(&admin, currentUserID).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "User tidak ditemukan"})
 	}
 
@@ -222,13 +223,13 @@ func UpdateProfile(c *fiber.Ctx) error {
 	// Cek bentrok username
 	if input.Username != "" {
 		var existing models.Admin
-		if err := DB.Where("username = ? AND id != ?", input.Username, currentUserID).First(&existing).Error; err == nil {
+		if err := database.DB.Where("username = ? AND id != ?", input.Username, currentUserID).First(&existing).Error; err == nil {
 			return c.Status(400).JSON(fiber.Map{"error": "Username sudah digunakan oleh pengguna lain"})
 		}
 	}
 
 	var admin models.Admin
-	if err := DB.First(&admin, currentUserID).Error; err != nil {
+	if err := database.DB.First(&admin, currentUserID).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "User tidak ditemukan"})
 	}
 
@@ -244,7 +245,7 @@ func UpdateProfile(c *fiber.Ctx) error {
 		admin.Password = string(hashed)
 	}
 
-	if err := DB.Save(&admin).Error; err != nil {
+	if err := database.DB.Save(&admin).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": "Gagal menyimpan profil: " + err.Error()})
 	}
 

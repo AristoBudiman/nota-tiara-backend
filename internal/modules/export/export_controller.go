@@ -1,6 +1,8 @@
-package main
+package export
 
 import (
+	"backend/internal/database"
+	"backend/internal/shared"
 	"fmt"
 	"sort"
 	"strings"
@@ -60,7 +62,7 @@ func ExportCatatanBesar(c *fiber.Ctx) error {
 	if startDateStr == "" || endDateStr == "" || accStartDateStr == "" {
 		tanggal := c.Query("tanggal")
 		if tanggal == "" {
-			tanggal = wib().Format("2006-01-02")
+			tanggal = shared.Wib().Format("2006-01-02")
 		}
 		startDateStr = tanggal
 		endDateStr = tanggal
@@ -87,7 +89,7 @@ func ExportCatatanBesar(c *fiber.Ctx) error {
 		NamaBarang string
 	}
 	var allBarangs []BarangItem
-	if err := DB.Raw("SELECT id, nama_barang FROM barangs ORDER BY id ASC").Scan(&allBarangs).Error; err != nil {
+	if err := database.DB.Raw("SELECT id, nama_barang FROM barangs ORDER BY id ASC").Scan(&allBarangs).Error; err != nil {
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 	}
 
@@ -190,7 +192,7 @@ func ExportCatatanBesar(c *fiber.Ctx) error {
 			GROUP BY barangs.id, barangs.nama_barang, tokos.nama_toko, CAST(nota.tanggal_kirim AS DATE), nota.id
 		`, kirimDateExpr, returDateExpr, kirimDateExpr, returDateExpr, siklusFilter)
 
-		err := DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
+		err := database.DB.Raw(query, tanggal, tanggal, tanggal, tanggal, tanggal).Scan(&results).Error
 		if err != nil {
 			return c.Status(500).JSON(fiber.Map{"error": err.Error()})
 		}
@@ -204,7 +206,7 @@ func ExportCatatanBesar(c *fiber.Ctx) error {
 		`, kirimDateExpr, kirimDateExpr)
 		
 		var totalKirimLalu float64
-		DB.Raw(queryKirimLalu, accStartDateStr, tanggal).Scan(&totalKirimLalu)
+		database.DB.Raw(queryKirimLalu, accStartDateStr, tanggal).Scan(&totalKirimLalu)
 
 		queryReturLalu := fmt.Sprintf(`
 			SELECT COALESCE(SUM(nota_details.harga_retur), 0)
@@ -214,7 +216,7 @@ func ExportCatatanBesar(c *fiber.Ctx) error {
 		`, returDateExpr, returDateExpr)
 
 		var totalReturLalu float64
-		DB.Raw(queryReturLalu, accStartDateStr, tanggal).Scan(&totalReturLalu)
+		database.DB.Raw(queryReturLalu, accStartDateStr, tanggal).Scan(&totalReturLalu)
 
 		if len(results) == 0 && totalKirimLalu == 0 && totalReturLalu == 0 {
 			continue // Skip creating sheet if no data at all
@@ -591,12 +593,12 @@ func ExportCatatanPesanan(c *fiber.Ctx) error {
 	tgl := c.Query("tanggal")
 
 	if tgl == "" {
-		tgl = wib().Format("2006-01-02")
+		tgl = shared.Wib().Format("2006-01-02")
 	}
 
 	var results []CatatanPesananResult
 
-	err := DB.Table("nota_pesanan_details").
+	err := database.DB.Table("nota_pesanan_details").
 		Select("nota_pesanan_details.nama_barang_bebas, nota_pesanans.nama_toko_snapshot, nota_pesanans.jenis_pengambilan, SUM(nota_pesanan_details.banyak) as total_banyak, SUM(nota_pesanan_details.subtotal) as total_rupiah").
 		Joins("join nota_pesanans on nota_pesanans.id = nota_pesanan_details.nota_pesanan_id").
 		Where("DATE(nota_pesanans.tanggal_kirim) = ?", tgl).

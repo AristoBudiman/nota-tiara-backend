@@ -16,4 +16,4 @@ build:
 
 # Generate dokumen Swagger API via Docker
 swagger:
-	docker exec -it nota_tiara_backend swag init --parseDependency --parseInternal
+	docker exec -it nota_tiara_backend swag init -g cmd/api/main.go --parseDependency --parseInternal

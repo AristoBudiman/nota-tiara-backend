@@ -1,6 +1,8 @@
-package main
+package nota
 
 import (
+	"backend/internal/database"
+	"backend/internal/shared"
 	"backend/models"
 	"fmt"
 	"strconv"
@@ -29,7 +31,7 @@ func GetNextNotaNumber(c *fiber.Ctx) error {
 
 	var notaTerakhir models.Nota
 	// Cari 1 nota terakhir yang dibuat untuk toko ini (berdasarkan ID terbesar)
-	err := DB.Unscoped().Where("toko_id = ?", tokoID).Order("id desc").First(&notaTerakhir).Error
+	err := database.DB.Unscoped().Where("toko_id = ?", tokoID).Order("id desc").First(&notaTerakhir).Error
 
 	nextUrutan := 1
 	if err == nil && notaTerakhir.NoNota != "" {
@@ -46,7 +48,7 @@ func GetNextNotaNumber(c *fiber.Ctx) error {
 	} else {
 		// Fallback jika belum ada nota sama sekali untuk toko ini
 		var count int64
-		DB.Unscoped().Model(&models.Nota{}).Where("toko_id = ?", tokoID).Count(&count)
+		database.DB.Unscoped().Model(&models.Nota{}).Where("toko_id = ?", tokoID).Count(&count)
 		nextUrutan = int(count) + 1
 	}
 
@@ -98,7 +100,7 @@ func CreateNota(c *fiber.Ctx) error {
 	}
 
 	var toko models.Toko
-	if err := DB.First(&toko, input.TokoID).Error; err != nil {
+	if err := database.DB.First(&toko, input.TokoID).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Toko tidak ditemukan"})
 	}
 
@@ -166,7 +168,7 @@ func CreateNota(c *fiber.Ctx) error {
 	var totalRetur float64
 	for _, d := range input.Details {
 		var barang models.Barang
-		if err := DB.First(&barang, d.BarangID).Error; err == nil {
+		if err := database.DB.First(&barang, d.BarangID).Error; err == nil {
 			subtotalKirim := float64(d.BanyakKirim) * barang.HargaDefault
 			subtotalRetur := float64(d.BanyakRetur) * barang.HargaDefault
 			totalKirim += subtotalKirim
@@ -188,7 +190,7 @@ func CreateNota(c *fiber.Ctx) error {
 	nota.JumlahRetur = totalRetur
 	nota.TotalBayar = totalKirim - totalRetur - input.TotalDiskon - input.TotalVoucher
 
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 	if err := tx.Create(&nota).Error; err != nil {
 		tx.Rollback()
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -202,7 +204,7 @@ func CreateNota(c *fiber.Ctx) error {
 	if settingKas.Value == "true" {
 		if input.IsLunas {
 			tx.Create(&models.TransaksiKas{
-				Tanggal:    wib(),
+				Tanggal:    shared.Wib(),
 				Kategori:   "REGULER",
 				Jenis:      "MASUK",
 				Nominal:    nota.TotalBayar,
@@ -210,7 +212,7 @@ func CreateNota(c *fiber.Ctx) error {
 				NoNotaRef:  nota.NoNota,
 				CreatedBy:  adminID,
 			})
-			TambahSaldoKas(tx, nota.TotalBayar)
+			shared.TambahSaldoKas(tx, nota.TotalBayar)
 		}
 	}
 	tx.Commit()
@@ -274,9 +276,9 @@ func UpdateNota(c *fiber.Ctx) error {
 		}
 	}
 	if len(sentDetailIDs) > 0 {
-		DB.Where("nota_id = ? AND id NOT IN ?", id, sentDetailIDs).Delete(&models.NotaDetail{})
+		database.DB.Where("nota_id = ? AND id NOT IN ?", id, sentDetailIDs).Delete(&models.NotaDetail{})
 	} else {
-		DB.Where("nota_id = ?", id).Delete(&models.NotaDetail{})
+		database.DB.Where("nota_id = ?", id).Delete(&models.NotaDetail{})
 	}
 
 	for _, d := range input.Details {
@@ -285,7 +287,7 @@ func UpdateNota(c *fiber.Ctx) error {
 
 		if d.ID != 0 {
 			// Kasus 1: Detail sudah ada, update KIRIM dan RETUR
-			DB.Model(&models.NotaDetail{}).Where("id = ?", d.ID).Updates(map[string]interface{}{
+			database.DB.Model(&models.NotaDetail{}).Where("id = ?", d.ID).Updates(map[string]interface{}{
 				"banyak_kirim": d.BanyakKirim, // <--- 3. SIMPAN QTY KIRIM BARU
 				"harga_kirim":  hKirim,        // <--- 4. SIMPAN HARGA KIRIM BARU
 				"banyak_retur": d.BanyakRetur,
@@ -294,7 +296,7 @@ func UpdateNota(c *fiber.Ctx) error {
 		} else if d.BanyakRetur > 0 || d.BanyakKirim > 0 {
 			// Kasus 2: Tambah baris baru jika ada isian kirim/retur baru
 			var barang models.Barang
-			DB.First(&barang, d.BarangID)
+			database.DB.First(&barang, d.BarangID)
 
 			parsedID, err := strconv.Atoi(id)
 			if err != nil {
@@ -311,14 +313,14 @@ func UpdateNota(c *fiber.Ctx) error {
 				BanyakRetur:        d.BanyakRetur,
 				HargaRetur:         hRetur,
 			}
-			DB.Create(&newDetail)
+			database.DB.Create(&newDetail)
 		}
 	}
 
 	// Hitung ulang total Kirim & Retur untuk Header Nota
 	var totalKirim, totalRetur float64
-	DB.Model(&models.NotaDetail{}).Where("nota_id = ?", id).Select("COALESCE(SUM(harga_kirim), 0)").Row().Scan(&totalKirim)
-	DB.Model(&models.NotaDetail{}).Where("nota_id = ?", id).Select("COALESCE(SUM(harga_retur), 0)").Row().Scan(&totalRetur)
+	database.DB.Model(&models.NotaDetail{}).Where("nota_id = ?", id).Select("COALESCE(SUM(harga_kirim), 0)").Row().Scan(&totalKirim)
+	database.DB.Model(&models.NotaDetail{}).Where("nota_id = ?", id).Select("COALESCE(SUM(harga_retur), 0)").Row().Scan(&totalRetur)
 
 	// LOGIKA UANG RIIL
 	totalBayarAkhir := totalKirim - totalRetur - input.TotalDiskon - input.TotalVoucher
@@ -328,7 +330,7 @@ func UpdateNota(c *fiber.Ctx) error {
 		if input.TanggalLunas != "" {
 			tParsed, err := time.Parse("2006-01-02", input.TanggalLunas)
 			if err == nil {
-				sekarang := wib()
+				sekarang := shared.Wib()
 				if tParsed.Format("2006-01-02") == sekarang.Format("2006-01-02") {
 					tParsed = sekarang
 				} else {
@@ -338,14 +340,14 @@ func UpdateNota(c *fiber.Ctx) error {
 			}
 		}
 		if tglLunas == nil {
-			skrg := wib()
+			skrg := shared.Wib()
 			tglLunas = &skrg
 		}
 	} else {
 		tglLunas = nil
 	}
 
-	DB.Model(&models.Nota{}).Where("id = ?", id).Updates(map[string]interface{}{
+	database.DB.Model(&models.Nota{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"tanggal_kirim": tglBaru,
 		"jumlah_kirim":  totalKirim, // <--- 5. WAJIB UPDATE TOTAL KIRIM DI HEADER
 		"jumlah_retur":  totalRetur,
@@ -362,17 +364,17 @@ func UpdateNota(c *fiber.Ctx) error {
 	// FULL SYNC KAS: UPDATE NOTA REGULER
 	// ==========================================
 	var settingKas models.PengaturanSistem
-	DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&settingKas)
+	database.DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&settingKas)
 
 	if settingKas.Value == "true" {
 		var notaLama models.Nota
-		DB.First(&notaLama, id)
+		database.DB.First(&notaLama, id)
 
 		adminID := c.Locals("admin_id").(uint)
 		var kasReguler models.TransaksiKas
 
 		// Ganti .First() menjadi .Find()
-		result := DB.Where("no_nota_ref = ? AND kategori = 'REGULER'", notaLama.NoNota).Find(&kasReguler)
+		result := database.DB.Where("no_nota_ref = ? AND kategori = 'REGULER'", notaLama.NoNota).Find(&kasReguler)
 
 		if input.IsLunas {
 			ket := fmt.Sprintf("Pelunasan Reguler - %s (Toko: %s)", notaLama.NoNota, notaLama.NamaTokoSnapshot)
@@ -381,15 +383,15 @@ func UpdateNota(c *fiber.Ctx) error {
 			if result.RowsAffected > 0 {
 				selisih := totalBayarAkhir - kasReguler.Nominal
 				// Sudah ada kasnya, UPDATE nominalnya (Bisa jadi ada tambahan retur/diskon)
-				DB.Model(&kasReguler).Updates(map[string]interface{}{
+				database.DB.Model(&kasReguler).Updates(map[string]interface{}{
 					"nominal":    totalBayarAkhir,
 					"keterangan": ket,
 					"tanggal":    *tglLunas,
 				})
-				TambahSaldoKas(DB, selisih)
+				shared.TambahSaldoKas(database.DB, selisih)
 			} else {
 				// Belum ada, CREATE kas masuk
-				DB.Create(&models.TransaksiKas{
+				database.DB.Create(&models.TransaksiKas{
 					Tanggal:    *tglLunas,
 					Kategori:   "REGULER",
 					Jenis:      "MASUK",
@@ -398,13 +400,13 @@ func UpdateNota(c *fiber.Ctx) error {
 					NoNotaRef:  notaLama.NoNota,
 					CreatedBy:  adminID,
 				})
-				TambahSaldoKas(DB, totalBayarAkhir)
+				shared.TambahSaldoKas(database.DB, totalBayarAkhir)
 			}
 		} else {
 			// Jika TIDAK LUNAS (atau Batal Lunas), HAPUS KAS JIKA ADA!
 			if result.RowsAffected > 0 { // Ganti pengecekan errKas di sini juga
-				DB.Unscoped().Delete(&kasReguler)
-				KurangiSaldoKas(DB, kasReguler.Nominal)
+				database.DB.Unscoped().Delete(&kasReguler)
+				shared.KurangiSaldoKas(database.DB, kasReguler.Nominal)
 			}
 		}
 	}
@@ -426,7 +428,7 @@ func UpdateNota(c *fiber.Ctx) error {
 // @Router /notas/{id}/batal [put]
 func BatalkanNota(c *fiber.Ctx) error {
 	id := c.Params("id")
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 
 	var nota models.Nota
 	if err := tx.First(&nota, id).Error; err != nil {
@@ -444,7 +446,7 @@ func BatalkanNota(c *fiber.Ctx) error {
 	var kasList []models.TransaksiKas
 	tx.Where("no_nota_ref = ?", nota.NoNota).Find(&kasList)
 	for _, k := range kasList {
-		KurangiSaldoKas(tx, k.Nominal)
+		shared.KurangiSaldoKas(tx, k.Nominal)
 	}
 	tx.Unscoped().Where("no_nota_ref = ?", nota.NoNota).Delete(&models.TransaksiKas{})
 
@@ -466,7 +468,7 @@ func BatalkanNota(c *fiber.Ctx) error {
 // @Router /notas/{id}/pulihkan [put]
 func PulihkanNota(c *fiber.Ctx) error {
 	id := c.Params("id")
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 
 	var nota models.Nota
 	if err := tx.First(&nota, id).Error; err != nil {
@@ -487,7 +489,7 @@ func PulihkanNota(c *fiber.Ctx) error {
 	if settingKas.Value == "true" && nota.IsLunas {
 		adminID := c.Locals("admin_id").(uint)
 		tx.Create(&models.TransaksiKas{
-			Tanggal:    wib(),
+			Tanggal:    shared.Wib(),
 			Kategori:   "REGULER",
 			Jenis:      "MASUK",
 			Nominal:    nota.TotalBayar, // Masukkan nilai akhir nota
@@ -495,7 +497,7 @@ func PulihkanNota(c *fiber.Ctx) error {
 			NoNotaRef:  nota.NoNota,
 			CreatedBy:  adminID,
 		})
-		TambahSaldoKas(tx, nota.TotalBayar)
+		shared.TambahSaldoKas(tx, nota.TotalBayar)
 	}
 
 	tx.Commit()
@@ -520,7 +522,7 @@ func GetNotas(c *fiber.Ctx) error {
 	endDate := c.Query("end_date")
 
 	// Siapkan pondasi query
-	query := DB.Preload("Toko").Preload("Details").Preload("Details.Barang").Order("id desc")
+	query := database.DB.Preload("Toko").Preload("Details").Preload("Details.Barang").Order("id desc")
 
 	// Jika ada filter tanggal, tambahkan klausa WHERE
 	if startDate != "" && endDate != "" {
@@ -545,7 +547,7 @@ func GetNotas(c *fiber.Ctx) error {
 func GetNotaByID(c *fiber.Ctx) error {
 	id := c.Params("id")
 	var nota models.Nota
-	if err := DB.Preload("Toko").Preload("Details", func(db *gorm.DB) *gorm.DB {
+	if err := database.DB.Preload("Toko").Preload("Details", func(db *gorm.DB) *gorm.DB {
 		return db.Order("nota_details.id ASC")
 	}).First(&nota, id).Error; err != nil {
 		return c.Status(404).JSON(fiber.Map{"error": "Nota tidak ditemukan"})
@@ -569,13 +571,13 @@ func GetDashboardSales(c *fiber.Ctx) error {
 	var poTugas []models.NotaPesanan
 
 	// Nota Aktif: 8 jam terakhir, status bebas
-	DB.Preload("Toko").Where("created_by = ? AND created_at >= ?", adminID, wib().Add(-8*time.Hour)).Order("id desc").Find(&notaAktif)
+	database.DB.Preload("Toko").Where("created_by = ? AND created_at >= ?", adminID, shared.Wib().Add(-8*time.Hour)).Order("id desc").Find(&notaAktif)
 
 	// Tugas Khusus (Reguler) dari Superadmin
-	DB.Preload("Toko").Where("assigned_to = ? AND (jumlah_retur = 0 OR updated_at > ?)", adminID, wib().Add(-12*time.Hour)).Order("id desc").Find(&notaTugas)
+	database.DB.Preload("Toko").Where("assigned_to = ? AND (jumlah_retur = 0 OR updated_at > ?)", adminID, shared.Wib().Add(-12*time.Hour)).Order("id desc").Find(&notaTugas)
 
 	// BARU: Tugas Khusus Pesanan (PO) dari Superadmin yang BELUM SELESAI
-	DB.Where("assigned_to = ? AND status != 'DIAMBIL'", adminID).Order("id desc").Find(&poTugas)
+	database.DB.Where("assigned_to = ? AND status != 'DIAMBIL'", adminID).Order("id desc").Find(&poTugas)
 
 	// Kirim semua tugas ke Vue
 	return c.JSON(fiber.Map{"aktif": notaAktif, "tugas": notaTugas, "tugas_po": poTugas})
@@ -593,8 +595,8 @@ func GetKunjunganToko(c *fiber.Ctx) error { // Memeriksa tagihan Retur saat tiba
 	tokoID := c.Params("toko_id")
 	var notaBelumRetur []models.Nota
 
-	DB.Preload("Toko").Where("toko_id = ? AND status = 'KIRIM' AND jumlah_retur = 0 AND tanggal_kirim >= ?",
-		tokoID, wib().AddDate(0, -1, 0)).Order("tanggal_kirim asc").Find(&notaBelumRetur)
+	database.DB.Preload("Toko").Where("toko_id = ? AND status = 'KIRIM' AND jumlah_retur = 0 AND tanggal_kirim >= ?",
+		tokoID, shared.Wib().AddDate(0, -1, 0)).Order("tanggal_kirim asc").Find(&notaBelumRetur)
 
 	return c.JSON(notaBelumRetur)
 }

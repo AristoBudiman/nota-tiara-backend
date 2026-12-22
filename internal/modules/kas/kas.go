@@ -1,35 +1,14 @@
-package main
+package kas
 
 import (
+	"backend/internal/database"
+	"backend/internal/shared"
 	"backend/models"
 	"fmt"
 	"time"
 
 	"github.com/gofiber/fiber/v2"
-	"gorm.io/gorm"
 )
-
-// ==========================================
-// HELPER SALDO KAS MASTER
-// ==========================================
-
-func TambahSaldoKas(tx *gorm.DB, nominal float64) error {
-	var master models.MasterKas
-	if err := tx.First(&master, 1).Error; err != nil {
-		master = models.MasterKas{ID: 1, Saldo: nominal}
-		return tx.Create(&master).Error
-	}
-	return tx.Model(&master).UpdateColumn("saldo", gorm.Expr("saldo + ?", nominal)).Error
-}
-
-func KurangiSaldoKas(tx *gorm.DB, nominal float64) error {
-	var master models.MasterKas
-	if err := tx.First(&master, 1).Error; err != nil {
-		master = models.MasterKas{ID: 1, Saldo: -nominal}
-		return tx.Create(&master).Error
-	}
-	return tx.Model(&master).UpdateColumn("saldo", gorm.Expr("saldo - ?", nominal)).Error
-}
 
 // 1. Tarik Data Kas (Bisa difilter per bulan/kategori nanti di Vue)
 //
@@ -48,7 +27,7 @@ func GetKas(c *fiber.Ctx) error {
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
 
-	query := DB.Order("tanggal desc, id desc")
+	query := database.DB.Order("tanggal desc, id desc")
 
 	if startDate != "" && endDate != "" {
 		query = query.Where("DATE(tanggal) >= ? AND DATE(tanggal) <= ?", startDate, endDate)
@@ -59,15 +38,15 @@ func GetKas(c *fiber.Ctx) error {
 	}
 
 	var master models.MasterKas
-	DB.First(&master, 1)
+	database.DB.First(&master, 1)
 
 	saldoAkhirPeriode := master.Saldo
 	if endDate != "" {
-		hariIni := wib().Format("2006-01-02")
+		hariIni := shared.Wib().Format("2006-01-02")
 		if endDate != hariIni {
 			var totalMasukBaru, totalKeluarBaru float64
-			DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND DATE(tanggal) > ?", endDate).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalMasukBaru)
-			DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND DATE(tanggal) > ?", endDate).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalKeluarBaru)
+			database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND DATE(tanggal) > ?", endDate).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalMasukBaru)
+			database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND DATE(tanggal) > ?", endDate).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalKeluarBaru)
 			saldoAkhirPeriode = saldoAkhirPeriode - totalMasukBaru + totalKeluarBaru
 		}
 	}
@@ -112,7 +91,7 @@ func CreateKas(c *fiber.Ctx) error {
 	}
 
 	tgl, _ := time.Parse("2006-01-02", input.Tanggal)
-	sekarang := wib()
+	sekarang := shared.Wib()
 	if tgl.Format("2006-01-02") == sekarang.Format("2006-01-02") {
 		tgl = sekarang // Jika hari ini, gunakan waktu persis detik ini
 	} else {
@@ -132,7 +111,7 @@ func CreateKas(c *fiber.Ctx) error {
 		CreatedBy:  adminID,
 	}
 
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 	if err := tx.Create(&kas).Error; err != nil {
 		tx.Rollback()
 		return c.Status(500).JSON(fiber.Map{"error": err.Error()})
@@ -140,9 +119,9 @@ func CreateKas(c *fiber.Ctx) error {
 
 	// Update Saldo Master
 	if kas.Jenis == "MASUK" {
-		TambahSaldoKas(tx, kas.Nominal)
+		shared.TambahSaldoKas(tx, kas.Nominal)
 	} else {
-		KurangiSaldoKas(tx, kas.Nominal)
+		shared.KurangiSaldoKas(tx, kas.Nominal)
 	}
 	tx.Commit()
 
@@ -164,7 +143,7 @@ func CreateKas(c *fiber.Ctx) error {
 // @Router /api/kas/{id} [delete]
 func DeleteKas(c *fiber.Ctx) error {
 	id := c.Params("id")
-	tx := DB.Begin()
+	tx := database.DB.Begin()
 
 	// Find dulu untuk mengembalikan saldo
 	var kas models.TransaksiKas
@@ -175,9 +154,9 @@ func DeleteKas(c *fiber.Ctx) error {
 
 	// Reverse (Kembalikan Saldo)
 	if kas.Jenis == "MASUK" {
-		KurangiSaldoKas(tx, kas.Nominal)
+		shared.KurangiSaldoKas(tx, kas.Nominal)
 	} else {
-		TambahSaldoKas(tx, kas.Nominal)
+		shared.TambahSaldoKas(tx, kas.Nominal)
 	}
 
 	if err := tx.Delete(&kas).Error; err != nil {
@@ -202,7 +181,7 @@ func DeleteKas(c *fiber.Ctx) error {
 // @Router /api/pengaturan/kas [get]
 func GetPengaturanKas(c *fiber.Ctx) error {
 	var setting models.PengaturanSistem
-	DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&setting)
+	database.DB.Where("key = ?", "ENABLE_KAS_SYNC").First(&setting)
 
 	isActive := setting.Value == "true"
 	return c.JSON(fiber.Map{"is_active": isActive})
@@ -234,7 +213,7 @@ func TogglePengaturanKas(c *fiber.Ctx) error {
 	}
 
 	// Update ke Database
-	DB.Model(&models.PengaturanSistem{}).Where("key = ?", "ENABLE_KAS_SYNC").Update("value", newVal)
+	database.DB.Model(&models.PengaturanSistem{}).Where("key = ?", "ENABLE_KAS_SYNC").Update("value", newVal)
 
 	return c.JSON(fiber.Map{
 		"message":   "Status sinkronisasi kas diperbarui!",
@@ -261,7 +240,7 @@ func GetAnalisisAsetLive(c *fiber.Ctx) error {
 	startDatePrive := c.Query("start_date") // Tanggal Mulai Hitung Prive
 
 	if targetDate == "" {
-		targetDate = wib().Format("2006-01-02")
+		targetDate = shared.Wib().Format("2006-01-02")
 	}
 
 	tglTarget, _ := time.Parse("2006-01-02", targetDate)
@@ -274,45 +253,45 @@ func GetAnalisisAsetLive(c *fiber.Ctx) error {
 	// 1. TOTAL KAS (Sampai tanggal target)
 	var kasLive float64
 	var master models.MasterKas
-	DB.First(&master, 1)
+	database.DB.First(&master, 1)
 	kasLive = master.Saldo
 
-	hariIni := wib().Format("2006-01-02")
+	hariIni := shared.Wib().Format("2006-01-02")
 	if targetDate != hariIni {
 		// Hitung mundur: Kas Dulu = Kas Sekarang - Masuk (Baru) + Keluar (Baru)
 		targetDateAkhir := targetDate + " 23:59:59"
 		hariIniAkhir := hariIni + " 23:59:59"
 		var totalMasukBaru, totalKeluarBaru float64
-		DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND tanggal > ? AND tanggal <= ?", targetDateAkhir, hariIniAkhir).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalMasukBaru)
-		DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND tanggal > ? AND tanggal <= ?", targetDateAkhir, hariIniAkhir).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalKeluarBaru)
+		database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND tanggal > ? AND tanggal <= ?", targetDateAkhir, hariIniAkhir).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalMasukBaru)
+		database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND tanggal > ? AND tanggal <= ?", targetDateAkhir, hariIniAkhir).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalKeluarBaru)
 		kasLive = kasLive - totalMasukBaru + totalKeluarBaru
 	}
 
 	// 2. TOTAL PIUTANG (Masih hutang dan dibuat sebelum/pada tanggal target ATAU lunas tapi setelah tanggal target)
 	var piutangReguler, piutangPO float64
 	targetDateAkhirMain := targetDate + " 23:59:59"
-	DB.Model(&models.Nota{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(total_bayar), 0)").Row().Scan(&piutangReguler)
-	DB.Model(&models.NotaPesanan{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(sisa_tagihan), 0)").Row().Scan(&piutangPO)
+	database.DB.Model(&models.Nota{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(total_bayar), 0)").Row().Scan(&piutangReguler)
+	database.DB.Model(&models.NotaPesanan{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(sisa_tagihan), 0)").Row().Scan(&piutangPO)
 	piutangLive := piutangReguler + piutangPO
 
 	// 3. TOTAL HUTANG (Belum lunas dan dibeli sebelum/pada tanggal target ATAU lunas tapi setelah tanggal target)
 	var hutangLive float64
-	DB.Model(&models.NotaPembelian{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND tanggal <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(total_biaya), 0)").Row().Scan(&hutangLive)
+	database.DB.Model(&models.NotaPembelian{}).Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND tanggal <= ?", targetDateAkhirMain, targetDateAkhirMain).Select("COALESCE(SUM(total_biaya), 0)").Row().Scan(&hutangLive)
 
 	// 4. NILAI PERSEDIAAN (Menggunakan stok saat ini)
 	var inventoryLive float64
-	DB.Model(&models.Bahan{}).Select("COALESCE(SUM(stok * harga_saat_ini), 0)").Row().Scan(&inventoryLive)
+	database.DB.Model(&models.Bahan{}).Select("COALESCE(SUM(stok * harga_saat_ini), 0)").Row().Scan(&inventoryLive)
 
 	// 5. HITUNG PRIVE (Flow: Dari start_date sampai targetDate)
 	var totalPrive float64
 	startDatePriveMulai := startDatePrive + " 00:00:00"
-	DB.Model(&models.TransaksiKas{}).
+	database.DB.Model(&models.TransaksiKas{}).
 		Where("kategori = 'RUMAH_TANGGA' AND jenis = 'KELUAR' AND tanggal >= ? AND tanggal <= ?", startDatePriveMulai, targetDateAkhirMain).
 		Select("COALESCE(SUM(nominal), 0)").Row().Scan(&totalPrive)
 
 	// 6. AMBIL DATA BULAN LALU (Snapshot terakhir sebelum targetDate)
 	var snapshotLalu models.AsetSnapshot
-	DB.Where("bulan < ?", targetDate).Order("bulan desc").First(&snapshotLalu)
+	database.DB.Where("bulan < ?", targetDate).Order("bulan desc").First(&snapshotLalu)
 
 	return c.JSON(fiber.Map{
 		"live": fiber.Map{
@@ -344,7 +323,7 @@ func GetAnalisisAsetLive(c *fiber.Ctx) error {
 func GetRincianAset(c *fiber.Ctx) error {
 	targetDate := c.Query("date")
 	if targetDate == "" {
-		targetDate = wib().Format("2006-01-02")
+		targetDate = shared.Wib().Format("2006-01-02")
 	}
 
 	type RincianItem struct {
@@ -362,7 +341,7 @@ func GetRincianAset(c *fiber.Ctx) error {
 	// 1. Piutang Reguler
 	var notas []models.Nota
 	targetDateAkhirRincian := targetDate + " 23:59:59"
-	DB.Preload("Toko").Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&notas)
+	database.DB.Preload("Toko").Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&notas)
 	for _, n := range notas {
 		mitra := ""
 		if n.TokoID != 0 {
@@ -380,7 +359,7 @@ func GetRincianAset(c *fiber.Ctx) error {
 
 	// 2. Piutang PO
 	var pos []models.NotaPesanan
-	DB.Preload("Toko").Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&pos)
+	database.DB.Preload("Toko").Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&pos)
 	for _, n := range pos {
 		mitra := n.NamaPemesan
 		if n.TokoID != nil && n.Toko.NamaToko != "" {
@@ -398,7 +377,7 @@ func GetRincianAset(c *fiber.Ctx) error {
 
 	// 3. Hutang
 	var bljs []models.NotaPembelian
-	DB.Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND tanggal <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&bljs)
+	database.DB.Where("(is_lunas = false OR (is_lunas = true AND tanggal_lunas > ?)) AND tanggal <= ?", targetDateAkhirRincian, targetDateAkhirRincian).Find(&bljs)
 	for _, n := range bljs {
 		tglLunas := ""
 		if n.TanggalLunas != nil {
@@ -432,7 +411,7 @@ func GetRincianMutasiKas(c *fiber.Ctx) error {
 	endDate := c.Query("end_date")
 
 	if endDate == "" {
-		endDate = wib().Format("2006-01-02")
+		endDate = shared.Wib().Format("2006-01-02")
 	}
 	if startDate == "" {
 		tglTarget, _ := time.Parse("2006-01-02", endDate)
@@ -441,20 +420,20 @@ func GetRincianMutasiKas(c *fiber.Ctx) error {
 
 	// 1. Dapatkan Saldo Kas Saat Ini
 	var master models.MasterKas
-	DB.First(&master, 1)
+	database.DB.First(&master, 1)
 
 	// 2. Hitung mundur untuk mendapatkan Saldo Awal (Tepat sebelum startDate)
 	// Saldo Awal = Saldo Sekarang - (Total Masuk dari startDate s/d HARI INI) + (Total Keluar dari startDate s/d HARI INI)
 	var mas, kel float64
 	startDateMulai := startDate + " 00:00:00"
 	endDateAkhir := endDate + " 23:59:59"
-	DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND tanggal >= ?", startDateMulai).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&mas)
-	DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND tanggal >= ?", startDateMulai).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kel)
+	database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND tanggal >= ?", startDateMulai).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&mas)
+	database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND tanggal >= ?", startDateMulai).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kel)
 	saldoAwal := master.Saldo - mas + kel
 
 	// 3. Tarik Transaksi Kas dalam Rentang Waktu Tersebut
 	var mutasi []models.TransaksiKas
-	DB.Where("tanggal >= ? AND tanggal <= ?", startDateMulai, endDateAkhir).Order("tanggal ASC, id ASC").Find(&mutasi)
+	database.DB.Where("tanggal >= ? AND tanggal <= ?", startDateMulai, endDateAkhir).Order("tanggal ASC, id ASC").Find(&mutasi)
 
 	// 4. Kalkulasi Saldo Berjalan dan Saldo Akhir
 	saldoBerjalan := saldoAwal
@@ -519,18 +498,18 @@ func SimpanSnapshotAset(c *fiber.Ctx) error {
 	var kM, kK, pR, pPO, inv, hL float64
 
 	// 1. KAS (Masuk dan Keluar DIBATASI sampai tanggal snapshot)
-	DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND DATE(tanggal) <= ?", tglStr).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kM)
-	DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND DATE(tanggal) <= ?", tglStr).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kK)
+	database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'MASUK' AND DATE(tanggal) <= ?", tglStr).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kM)
+	database.DB.Model(&models.TransaksiKas{}).Where("jenis = 'KELUAR' AND DATE(tanggal) <= ?", tglStr).Select("COALESCE(SUM(nominal), 0)").Row().Scan(&kK)
 
 	// 2. PIUTANG (Nota/PO yang dibuat s/d tanggal snapshot dan belum lunas ATAU lunas tapi setelah tanggal snapshot)
-	DB.Model(&models.Nota{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", tglStr, tglStr).Select("COALESCE(SUM(total_bayar), 0)").Row().Scan(&pR)
-	DB.Model(&models.NotaPesanan{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", tglStr, tglStr).Select("COALESCE(SUM(sisa_tagihan), 0)").Row().Scan(&pPO)
+	database.DB.Model(&models.Nota{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", tglStr, tglStr).Select("COALESCE(SUM(total_bayar), 0)").Row().Scan(&pR)
+	database.DB.Model(&models.NotaPesanan{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND status != 'DIBATALKAN' AND tanggal_kirim <= ?", tglStr, tglStr).Select("COALESCE(SUM(sisa_tagihan), 0)").Row().Scan(&pPO)
 
 	// 3. HUTANG (Pembelian s/d tanggal snapshot yang belum lunas ATAU lunas tapi setelah tanggal snapshot)
-	DB.Model(&models.NotaPembelian{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND tanggal <= ?", tglStr, tglStr).Select("COALESCE(SUM(total_biaya), 0)").Row().Scan(&hL)
+	database.DB.Model(&models.NotaPembelian{}).Where("(is_lunas = false OR (is_lunas = true AND DATE(tanggal_lunas) > ?)) AND tanggal <= ?", tglStr, tglStr).Select("COALESCE(SUM(total_biaya), 0)").Row().Scan(&hL)
 
 	// 4. PERSEDIAAN (Khusus stok gudang selalu mengambil keadaan real-time saat tombol dikunci)
-	DB.Model(&models.Bahan{}).Select("COALESCE(SUM(stok * harga_saat_ini), 0)").Row().Scan(&inv)
+	database.DB.Model(&models.Bahan{}).Select("COALESCE(SUM(stok * harga_saat_ini), 0)").Row().Scan(&inv)
 
 	kas := kM - kK
 	piutang := pR + pPO
@@ -546,10 +525,10 @@ func SimpanSnapshotAset(c *fiber.Ctx) error {
 	}
 
 	// Simpan atau Update (Timpa jika bulan tersebut sudah ada)
-	if err := DB.Where("bulan = ?", tglStr).First(&models.AsetSnapshot{}).Error; err == nil {
-		DB.Model(&models.AsetSnapshot{}).Where("bulan = ?", tglStr).Updates(snapshot)
+	if err := database.DB.Where("bulan = ?", tglStr).First(&models.AsetSnapshot{}).Error; err == nil {
+		database.DB.Model(&models.AsetSnapshot{}).Where("bulan = ?", tglStr).Updates(snapshot)
 	} else {
-		DB.Create(&snapshot)
+		database.DB.Create(&snapshot)
 	}
 
 	return c.JSON(fiber.Map{"message": "Snapshot aset berhasil dikunci!"})
@@ -569,7 +548,7 @@ func GetRiwayatAset(c *fiber.Ctx) error {
 	startDate := c.Query("start_date")
 	endDate := c.Query("end_date")
 
-	query := DB.Order("bulan desc")
+	query := database.DB.Order("bulan desc")
 
 	if startDate != "" && endDate != "" {
 		query = query.Where("DATE(bulan) >= ? AND DATE(bulan) <= ?", startDate, endDate)
