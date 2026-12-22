@@ -510,3 +510,37 @@ func TestFormatRupiahDanFuzzyMatch(t *testing.T) {
 	}
 }
 
+func TestGeminiInlineAudioPayload(t *testing.T) {
+	var receivedMime, receivedData string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var body geminiRequest
+		if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+			t.Fatalf("gagal decode request: %v", err)
+		}
+		for _, p := range body.Contents[0].Parts {
+			if p.InlineData != nil {
+				receivedMime = p.InlineData.MimeType
+				receivedData = p.InlineData.Data
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = w.Write([]byte(`{"candidates":[{"content":{"parts":[{"text":"{\"aksi\":\"baca_kas\",\"params\":{},\"transkrip\":\"Berapa saldo kas sekarang?\"}"}]}}]}`))
+	}))
+	defer srv.Close()
+
+	client := NewGeminiClient("test-key", "test-model")
+	client.BaseURL = srv.URL
+	rawOGG := []byte("OggS\x00\x02test-opus")
+	res, err := client.ParseIntent(context.Background(), "sys", "", rawOGG, "audio/ogg")
+	if err != nil {
+		t.Fatalf("ParseIntent audio gagal: %v", err)
+	}
+	if receivedMime != "audio/ogg" || receivedData == "" {
+		t.Fatalf("inlineData audio tidak terkirim benar: mime=%q len=%d", receivedMime, len(receivedData))
+	}
+	if res.Aksi != "baca_kas" || res.Transkrip != "Berapa saldo kas sekarang?" {
+		t.Fatalf("hasil parse audio tidak sesuai: %+v", res)
+	}
+}
+
+
