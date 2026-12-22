@@ -83,6 +83,11 @@ func ConnectDB() {
 		&models.KonversiBahan{},
 		&models.KonversiBahanDetail{},
 		&models.MasterKas{},
+		&models.AsistenTelegramLink{},
+		&models.AsistenKodeHubung{},
+		&models.AsistenPending{},
+		&models.AsistenUpdateTelegram{},
+		&models.AsistenLog{},
 	)
 	log.Println("Database & Tabel Berhasil Disiapkan! 🏗️")
 

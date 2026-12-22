@@ -3,6 +3,7 @@ package main
 import (
 	"backend/internal/database"
 	"backend/internal/middleware"
+	"backend/internal/modules/asisten"
 	"backend/internal/modules/auth"
 	"backend/internal/modules/export"
 	"backend/internal/modules/inventory"
@@ -246,6 +247,10 @@ func main() {
 	api.Get("/aset/rincian-kas", middleware.RequirePermission("view_analisis_aset"), kas.GetRincianMutasiKas)
 	api.Post("/aset/snapshot", middleware.RequirePermission("view_analisis_aset"), kas.SimpanSnapshotAset)
 	api.Get("/aset/riwayat", middleware.RequirePermission("view_analisis_aset"), kas.GetRiwayatAset)
+
+	// ASISTEN TIARA
+	asisten.RegisterRoutes(app, api)
+	asisten.Init()
 
 	appPort := os.Getenv("PORT")
 	if appPort == "" {
