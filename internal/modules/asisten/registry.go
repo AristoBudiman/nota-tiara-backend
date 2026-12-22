@@ -606,8 +606,8 @@ func initRegistry() {
 		Nama:           "tulis_catat_pembelian",
 		Jenis:          "tulis",
 		Label:          "Catat pembelian bahan baku",
-		Deskripsi:      "Mencatat belanja bahan baku (otomatis konversi satuan dan tambah stok). Wajib: bahan, qty, satuan, harga/subtotal, tanggal, is_lunas.",
-		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "is_lunas": "bool wajib", "keterangan": "opsional", "items": [{"bahan": "nama", "qty": 2, "satuan": "Sak", "subtotal": 450000}]}`,
+		Deskripsi:      "Mencatat belanja bahan baku (otomatis konversi satuan dan tambah stok). Wajib: bahan, qty, satuan, harga, tanggal, is_lunas. PENTING: selalu masukkan nominal harga ke field 'harga'. Isi 'jenis_harga'=\"total\" HANYA jika pengguna tegas menyebut kata total/semua/semuanya, atau 'jenis_harga'=\"satuan\" HANYA jika tegas menyebut per/@/masing-masing; jika tidak disebut, JANGAN isi jenis_harga.",
+		ParamSchema:    `{"tanggal": "YYYY-MM-DD wajib", "is_lunas": "bool wajib", "keterangan": "opsional", "items": [{"bahan": "nama", "qty": 2, "satuan": "Sak", "harga": 275000, "jenis_harga": "total|satuan (KOSONGKAN jika pengguna tidak tegas menyebut total atau per satuan)"}]}`,
 		PermissionsAny: []string{"manage_pembelian"},
 		Route:          "POST /api/pembelian",
 		PrepareTulis:   prepareCatatPembelian,
@@ -619,11 +619,14 @@ func initRegistry() {
 		Nama:           "tulis_ubah_status_pembelian",
 		Jenis:          "tulis",
 		Label:          "Ubah status lunas pembelian",
-		Deskripsi:      "Mengubah status lunas/belum lunas pada nota pembelian bahan.",
-		ParamSchema:    `{"pembelian_id": "angka wajib", "is_lunas": "bool wajib", "tanggal_lunas": "YYYY-MM-DD opsional"}`,
+		Deskripsi:      "Mengubah status lunas/belum lunas pada nota pembelian bahan (bisa dicari dari pembelian_id, tanggal, atau keterangan/bahan).",
+		ParamSchema:    `{"pembelian_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "keterangan": "opsional", "is_lunas": "bool wajib", "tanggal_lunas": "YYYY-MM-DD wajib jika menjadi lunas"}`,
 		PermissionsAny: []string{"manage_pembelian"},
 		Route:          "PUT /api/pembelian/:id/status",
 		PrepareTulis:   prepareUbahStatusPembelian,
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPembelianByMeta(ctx, uc, meta, ref, prepareUbahStatusPembelian)
+		},
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Status pembayaran pembelian #%v berhasil diperbarui!", meta["pembelian_id"])
 		},
@@ -632,12 +635,17 @@ func initRegistry() {
 		Nama:           "tulis_hapus_pembelian",
 		Jenis:          "tulis",
 		Label:          "Hapus/batalkan pembelian bahan",
-		Deskripsi:      "Membatalkan nota pembelian bahan dan mengurangi stok kembali.",
-		ParamSchema:    `{"pembelian_id": "angka wajib"}`,
+		Deskripsi:      "Membatalkan nota pembelian bahan dan mengurangi stok kembali (bisa dicari dari pembelian_id, tanggal, atau keterangan/bahan).",
+		ParamSchema:    `{"pembelian_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "keterangan": "opsional", "bahan": "opsional"}`,
 		PermissionsAny: []string{"manage_pembelian"},
 		Route:          "DELETE /api/pembelian/:id",
 		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
 			return prepareHapusPulihkanPembelian(ctx, uc, p, true)
+		},
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPembelianByMeta(ctx, uc, meta, ref, func(c context.Context, u UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+				return prepareHapusPulihkanPembelian(c, u, p, true)
+			})
 		},
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Pembelian #%v berhasil dibatalkan dan stok disesuaikan kembali!", meta["pembelian_id"])
@@ -647,12 +655,17 @@ func initRegistry() {
 		Nama:           "tulis_pulihkan_pembelian",
 		Jenis:          "tulis",
 		Label:          "Pulihkan pembelian bahan",
-		Deskripsi:      "Memulihkan nota pembelian bahan yang dibatalkan.",
-		ParamSchema:    `{"pembelian_id": "angka wajib"}`,
+		Deskripsi:      "Memulihkan nota pembelian bahan yang dibatalkan di tong sampah (bisa dicari dari pembelian_id, tanggal, atau keterangan).",
+		ParamSchema:    `{"pembelian_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "keterangan": "opsional"}`,
 		PermissionsAny: []string{"manage_pembelian"},
 		Route:          "PUT /api/pembelian/:id/pulihkan",
 		PrepareTulis: func(ctx context.Context, uc UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
 			return prepareHapusPulihkanPembelian(ctx, uc, p, false)
+		},
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckPembelianByMeta(ctx, uc, meta, ref, func(c context.Context, u UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
+				return prepareHapusPulihkanPembelian(c, u, p, false)
+			})
 		},
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Pembelian #%v berhasil dipulihkan!", meta["pembelian_id"])
@@ -677,13 +690,12 @@ func initRegistry() {
 		Nama:           "tulis_hapus_produksi_masak",
 		Jenis:          "tulis",
 		Label:          "Hapus catatan produksi masak",
-		Deskripsi:      "Membatalkan catatan produksi masak berdasarkan ID dan mengembalikan stok bahan.",
-		ParamSchema:    `{"masak_id": "angka wajib"}`,
+		Deskripsi:      "Membatalkan catatan produksi masak (bisa dicari dari masak_id atau tanggal + resep) dan mengembalikan stok bahan.",
+		ParamSchema:    `{"masak_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "resep": "nama resep opsional"}`,
 		PermissionsAny: []string{"manage_produksi_masak"},
 		Route:          "DELETE /api/produksi/masak/:id",
-		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
-			return prepareHapusByID(p, "masak_id", "produksi masak", "/api/produksi/masak")
-		},
+		PrepareTulis:   prepareHapusProduksiMasak,
+		RecheckTulis:   recheckHapusMasak,
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Catatan produksi masak #%v berhasil dibatalkan dan stok bahan dikembalikan!", meta["id"])
 		},
@@ -705,13 +717,12 @@ func initRegistry() {
 		Nama:           "tulis_hapus_produksi_matang",
 		Jenis:          "tulis",
 		Label:          "Hapus catatan produksi matang",
-		Deskripsi:      "Membatalkan catatan produksi matang berdasarkan ID dan mengembalikan stok kemasan.",
-		ParamSchema:    `{"matang_id": "angka wajib"}`,
+		Deskripsi:      "Membatalkan catatan produksi matang (bisa dicari dari matang_id atau tanggal + barang) dan mengembalikan stok kemasan.",
+		ParamSchema:    `{"matang_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "barang": "nama barang opsional"}`,
 		PermissionsAny: []string{"manage_produksi_matang"},
 		Route:          "DELETE /api/produksi/matang/:id",
-		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
-			return prepareHapusByID(p, "matang_id", "produksi matang", "/api/produksi/matang")
-		},
+		PrepareTulis:   prepareHapusProduksiMatang,
+		RecheckTulis:   recheckHapusMatang,
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Catatan produksi matang #%v berhasil dibatalkan!", meta["id"])
 		},
@@ -733,13 +744,12 @@ func initRegistry() {
 		Nama:           "tulis_hapus_barang_rusak",
 		Jenis:          "tulis",
 		Label:          "Hapus catatan barang rusak",
-		Deskripsi:      "Menghapus catatan barang rusak berdasarkan ID.",
-		ParamSchema:    `{"rusak_id": "angka wajib"}`,
+		Deskripsi:      "Menghapus catatan barang rusak (bisa dicari dari rusak_id atau tanggal + barang).",
+		ParamSchema:    `{"rusak_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "barang": "nama barang opsional"}`,
 		PermissionsAny: []string{"manage_barang_rusak"},
 		Route:          "DELETE /api/inventory/rusak/:id",
-		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
-			return prepareHapusByID(p, "rusak_id", "barang rusak", "/api/inventory/rusak")
-		},
+		PrepareTulis:   prepareHapusBarangRusak,
+		RecheckTulis:   recheckHapusRusak,
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Catatan barang rusak #%v berhasil dihapus!", meta["id"])
 		},
@@ -761,13 +771,12 @@ func initRegistry() {
 		Nama:           "tulis_hapus_pecah_barang",
 		Jenis:          "tulis",
 		Label:          "Hapus catatan pecah barang",
-		Deskripsi:      "Membatalkan riwayat pecah barang berdasarkan ID dan mengembalikan stok.",
-		ParamSchema:    `{"pecah_id": "angka wajib"}`,
+		Deskripsi:      "Membatalkan riwayat pecah barang (bisa dicari dari pecah_id, tanggal, atau bahan_asal) dan mengembalikan stok.",
+		ParamSchema:    `{"pecah_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "bahan_asal": "opsional"}`,
 		PermissionsAny: []string{"manage_pecah_barang"},
 		Route:          "DELETE /api/inventory/pecah-barang/:id",
-		PrepareTulis: func(_ context.Context, _ UserContext, p map[string]interface{}, _ ReferenceData) WritePrepareResult {
-			return prepareHapusByID(p, "pecah_id", "pecah barang", "/api/inventory/pecah-barang")
-		},
+		PrepareTulis:   prepareHapusPecahBarang,
+		RecheckTulis:   recheckHapusPecah,
 		AfterSaveTulis: func(_ context.Context, _ UserContext, _ *InternalAPIResponse, meta map[string]interface{}) string {
 			return fmt.Sprintf("✅ Riwayat pecah barang #%v dibatalkan dan stok dikembalikan!", meta["id"])
 		},

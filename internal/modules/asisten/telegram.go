@@ -603,10 +603,7 @@ func sendAsistenResponseToTelegram(ctx context.Context, sender TelegramSender, c
 	} else if len(resp.Tombol) > 0 {
 		rows := make([][]InlineKeyboardButton, 0, len(resp.Tombol))
 		for _, btn := range resp.Tombol {
-			cbData := "pilih:" + btn.Nilai
-			if len(cbData) > 64 {
-				cbData = cbData[:64]
-			}
+			cbData := truncateUTF8Bytes("pilih:"+btn.Nilai, 64)
 			rows = append(rows, []InlineKeyboardButton{
 				{Text: btn.Label, CallbackData: cbData},
 			})

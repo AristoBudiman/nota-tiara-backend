@@ -13,11 +13,15 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 )
 
 const defaultGeminiBaseURL = "https://generativelanguage.googleapis.com/v1beta/models"
 
-var ErrGeminiSibuk = errors.New("asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi")
+var (
+	ErrGeminiSibuk        = errors.New("asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi")
+	ErrFormatAudioDitolak = errors.New("format audio tidak didukung oleh server")
+)
 
 type GeminiClient struct {
 	APIKey     string
@@ -155,6 +159,10 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 			log.Printf("ℹ️ Gemini model %s menolak thinkingLevel=%q, mencoba fallback...", g.Model, mode)
 			continue
 		}
+		if len(audioBytes) > 0 && errors.Is(err, ErrFormatAudioDitolak) {
+			log.Printf("⚠️ Gemini menolak format audio (model=%s, mime=%s): %v", g.Model, audioMime, err)
+			return nil, ErrFormatAudioDitolak
+		}
 		g.logHeliumHintIfNeeded(statusCode, err.Error())
 		return nil, ErrGeminiSibuk
 	}
@@ -239,6 +247,16 @@ func (g *GeminiClient) callGenerateContent(ctx context.Context, systemPrompt str
 			if thinkingMode != "none" && (strings.Contains(lower, "thinking") || strings.Contains(lower, "unknown name")) {
 				return "", resp.StatusCode, true, fmt.Errorf("thinking rejected: HTTP 400")
 			}
+			hasAudio := false
+			for _, p := range parts {
+				if p.InlineData != nil {
+					hasAudio = true
+					break
+				}
+			}
+			if hasAudio && (strings.Contains(lower, "mime") || strings.Contains(lower, "audio") || strings.Contains(lower, "unsupported") || strings.Contains(lower, "invalid_argument") || strings.Contains(lower, "unable to process input")) {
+				return "", resp.StatusCode, false, fmt.Errorf("%w: %s", ErrFormatAudioDitolak, truncateStr(string(respBytes), 200))
+			}
 			return "", resp.StatusCode, false, fmt.Errorf("gemini HTTP 400: %s", truncateStr(string(respBytes), 200))
 		}
 
@@ -304,9 +322,32 @@ func parseGeminiIntentJSON(raw string) (*GeminiIntentResult, error) {
 	return &res, nil
 }
 
-func truncateStr(s string, maxLen int) string {
-	if len(s) <= maxLen {
+func truncateStr(s string, maxRunes int) string {
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(s)
+	if len(runes) <= maxRunes {
 		return s
 	}
-	return s[:maxLen] + "..."
+	return string(runes[:maxRunes]) + "..."
+}
+
+// truncateUTF8Bytes memotong string agar tidak melebihi maxBytes tanpa membelah karakter UTF-8 multi-byte.
+func truncateUTF8Bytes(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) == 0 {
+		return ""
+	}
+	if len(s) <= maxBytes {
+		return s
+	}
+	byteCount := 0
+	for byteCount < len(s) {
+		_, size := utf8.DecodeRuneInString(s[byteCount:])
+		if byteCount+size > maxBytes {
+			break
+		}
+		byteCount += size
+	}
+	return s[:byteCount]
 }

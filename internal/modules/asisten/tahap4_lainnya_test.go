@@ -157,7 +157,7 @@ func TestTahap4LainnyaIntegration(t *testing.T) {
 	database.DB.Order("id desc").First(&beli)
 	record("tulis_catat_pembelian", fmt.Sprintf("LULUS (#%d)", beli.ID), "Ditolak (403)", fmt.Sprintf("Stok Tepung: %s → %s gr (+25.000 gr / 1 Sak)", FormatAngka(stokTepung0), FormatAngka(stokTepung1)))
 
-	execAndAssert("tulis_ubah_status_pembelian", map[string]interface{}{"pembelian_id": beli.ID, "is_lunas": true}, nil)
+	execAndAssert("tulis_ubah_status_pembelian", map[string]interface{}{"pembelian_id": beli.ID, "is_lunas": true, "tanggal_lunas": "2026-08-15"}, nil)
 	database.DB.First(&beli, beli.ID)
 	record("tulis_ubah_status_pembelian", "LULUS", "Ditolak (403)", fmt.Sprintf("IsLunas=%v", beli.IsLunas))
 

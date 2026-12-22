@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/base64"
 	"io"
+	"log"
 	"strings"
 	"time"
 
@@ -173,15 +174,40 @@ func PostSuaraHandler(c *fiber.Ctx) error {
 	if idx := strings.Index(mimeType, ";"); idx > 0 {
 		mimeType = strings.TrimSpace(mimeType[:idx])
 	}
+	mimeType = strings.ToLower(strings.TrimSpace(mimeType))
+
+	if !isAllowedAudioMime(mimeType) {
+		CatatLogAsisten(uc.AdminID, uc.Kanal, "[audio]", "", "gagal", fiber.StatusUnsupportedMediaType, "format audio tidak didukung: "+mimeType)
+		return c.Status(fiber.StatusUnsupportedMediaType).JSON(fiber.Map{
+			"status": "format_ditolak",
+			"error":  "Format audio tidak didukung (" + mimeType + ").",
+			"pesan":  "Format audio tidak didukung (" + mimeType + ").",
+		})
+	}
 
 	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 	defer cancel()
 
 	resp := HandleAsistenInput(ctx, uc, "", data, mimeType)
+	if resp.Status == "format_ditolak" {
+		return c.Status(fiber.StatusUnsupportedMediaType).JSON(fiber.Map{
+			"status": "format_ditolak",
+			"error":  resp.Pesan,
+			"pesan":  resp.Pesan,
+		})
+	}
 	if len(resp.FileData) > 0 {
 		resp.FileBase64 = base64.StdEncoding.EncodeToString(resp.FileData)
 	}
 	return c.JSON(resp)
+}
+
+func isAllowedAudioMime(mime string) bool {
+	switch mime {
+	case "audio/ogg", "audio/webm", "audio/wav", "audio/x-wav", "audio/mp3", "audio/mpeg", "audio/mp4", "audio/x-m4a", "audio/aac", "audio/flac":
+		return true
+	}
+	return false
 }
 
 func PostKonfirmasiHandler(c *fiber.Ctx) error {
@@ -269,7 +295,7 @@ func CatatLogAsisten(adminID uint, kanal, inputTeks, aksi, status string, kodeSt
 	if database.DB == nil {
 		return
 	}
-	_ = database.DB.Create(&models.AsistenLog{
+	if err := database.DB.Create(&models.AsistenLog{
 		Waktu:           time.Now(),
 		AdminID:         adminID,
 		Kanal:           kanal,
@@ -278,5 +304,8 @@ func CatatLogAsisten(adminID uint, kanal, inputTeks, aksi, status string, kodeSt
 		Status:          status,
 		KodeStatusRoute: kodeStatus,
 		RingkasanHasil:  ringkasan,
-	}).Error
+	}).Error; err != nil {
+		log.Printf("⚠️ Asisten gagal menyimpan asisten_log (admin_id=%d, kanal=%s, aksi=%s, status=%s): %v",
+			adminID, kanal, aksi, status, err)
+	}
 }

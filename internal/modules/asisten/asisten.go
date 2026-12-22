@@ -4,8 +4,10 @@ import (
 	"backend/internal/database"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -141,6 +143,13 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	now := time.Now()
 	trimmed := strings.TrimSpace(text)
 
+	// Tangani tombol pilihan baca berbasis ID (Perbaikan #8) tanpa round-trip Gemini
+	if len(audioBytes) == 0 && strings.HasPrefix(trimmed, "baca:") {
+		if resp, handled := handleDirectReadCallback(ctx, uc, trimmed); handled {
+			return resp
+		}
+	}
+
 	// Cek apakah pengguna sedang memiliki draf aktif (status="draf", 15 menit)
 	_, activeDraft := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, now)
 	if activeDraft != nil && len(audioBytes) == 0 {
@@ -157,15 +166,27 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 				Pesan:  "Silakan ketik tanggal yang diinginkan (format YYYY-MM-DD, misalnya 2026-08-10).",
 			}
 		}
-		if mergedParams, ok := TryQuickMergeDraft(activeDraft, trimmed); ok {
+		ref := FetchReferenceData(ctx, uc)
+		if mergedParams, ok := TryQuickMergeDraft(activeDraft, trimmed, ref); ok {
 			if aksiDef, exists := GetAction(activeDraft.Aksi); exists && aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
 				if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
 					CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
 					return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Pesan: "Maaf, akun Anda tidak memiliki izin untuk aksi ini."}
 				}
-				ref := FetchReferenceData(ctx, uc)
 				return executeWritePrepare(ctx, uc, aksiDef, mergedParams, ref, trimmed, "")
 			}
+		}
+	}
+
+	// Perbaikan #3: jika tidak ada draf aktif, cek apakah ada pratinjau aktif yang belum dipakai (untuk koreksi atau batal)
+	var activePreview *PendingWritePayload
+	if activeDraft == nil {
+		_, activePreview = GetActivePreview(database.DB, uc.AdminID, uc.Kanal, now)
+		if activePreview != nil && len(audioBytes) == 0 && IsCancelPhrase(trimmed) {
+			CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
+			msg := "Pratinjau dibatalkan. Tidak ada data yang disimpan."
+			CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, activePreview.Aksi, "dibatalkan", 0, msg)
+			return AsistenResponse{Status: "dibatalkan", Aksi: activePreview.Aksi, Pesan: msg}
 		}
 	}
 
@@ -177,15 +198,26 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	allowed := FilterActionsForUser(uc.Role, uc.Permissions)
 	ref := FetchReferenceData(ctx, uc)
 
-	draftCtxStr := ""
+	contextStr := ""
 	if activeDraft != nil {
 		b, _ := json.Marshal(activeDraft)
-		draftCtxStr = fmt.Sprintf("Draf aktif: %s", string(b))
+		contextStr = fmt.Sprintf("DRAF AKTIF: %s", string(b))
+	} else if activePreview != nil && activePreview.OriginalParams != nil {
+		b, _ := json.Marshal(map[string]interface{}{
+			"aksi":   activePreview.Aksi,
+			"params": activePreview.OriginalParams,
+		})
+		contextStr = fmt.Sprintf("PRATINJAU AKTIF (belum disimpan): %s", string(b))
 	}
-	systemPrompt := BuildSystemPrompt(allowed, ref, draftCtxStr)
+	systemPrompt := BuildSystemPrompt(allowed, ref, contextStr)
 
 	intent, err := parser.ParseIntent(ctx, systemPrompt, text, audioBytes, audioMime)
 	if err != nil {
+		if errors.Is(err, ErrFormatAudioDitolak) {
+			msg := "Format rekaman suara tidak didukung oleh server."
+			CatatLogAsisten(uc.AdminID, uc.Kanal, "[audio]", "", "gagal", 415, err.Error())
+			return AsistenResponse{Status: "format_ditolak", Pesan: msg}
+		}
 		CatatLogAsisten(uc.AdminID, uc.Kanal, text, "", "gagal", 0, err.Error())
 		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
 	}
@@ -197,7 +229,8 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 
 	if intent.Aksi == "batal_draf" {
 		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
-		msg := "Draf dibatalkan. Tidak ada data yang disimpan."
+		CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
+		msg := "Dibatalkan. Tidak ada data yang disimpan."
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "batal_draf", "dibatalkan", 0, msg)
 		return AsistenResponse{Status: "dibatalkan", Aksi: "batal_draf", Transkrip: intent.Transkrip, Pesan: msg}
 	}
@@ -250,13 +283,62 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	if aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
 		params := intent.Params
 		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
-			params = MergeDraftParams(activeDraft.Params, intent.Params)
+			params = MergeCorrectionParams(activeDraft.Params, intent.Params, ref)
+		} else if activePreview != nil && activePreview.Aksi == aksiDef.Nama && activePreview.OriginalParams != nil {
+			// Perbaikan #3: koreksi atas pratinjau aktif ("keju 10 saja") memperbarui pratinjau itu
+			params = MergeCorrectionParams(activePreview.OriginalParams, intent.Params, ref)
 		}
 		return executeWritePrepare(ctx, uc, aksiDef, params, ref, logInput, intent.Transkrip)
 	}
 
 	msg := "Maaf, aksi ini belum tersedia."
 	return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
+}
+
+func handleDirectReadCallback(ctx context.Context, uc UserContext, cmd string) (AsistenResponse, bool) {
+	parts := strings.Split(cmd, ":")
+	if len(parts) < 3 {
+		return AsistenResponse{}, false
+	}
+	ref := FetchReferenceData(ctx, uc)
+	var aksiName string
+	params := map[string]interface{}{}
+	switch {
+	case len(parts) == 4 && parts[1] == "notas" && parts[2] == "toko":
+		aksiName = "baca_notas"
+		if id, err := strconv.Atoi(parts[3]); err == nil && id > 0 {
+			params["toko"] = lookupRefNameByID("toko", uint(id), ref)
+		}
+	case len(parts) == 3 && parts[1] == "rangkuman_toko":
+		aksiName = "baca_rangkuman_per_toko"
+		if id, err := strconv.Atoi(parts[2]); err == nil && id > 0 {
+			params["toko"] = lookupRefNameByID("toko", uint(id), ref)
+		}
+	case len(parts) == 3 && parts[1] == "kunjungan":
+		aksiName = "baca_kunjungan_toko"
+		if id, err := strconv.Atoi(parts[2]); err == nil && id > 0 {
+			params["toko"] = lookupRefNameByID("toko", uint(id), ref)
+		}
+	case len(parts) == 3 && parts[1] == "bahan":
+		aksiName = "baca_bahan"
+		if id, err := strconv.Atoi(parts[2]); err == nil && id > 0 {
+			params["bahan"] = lookupRefNameByID("bahan", uint(id), ref)
+		}
+	default:
+		return AsistenResponse{}, false
+	}
+
+	aksiDef, ok := GetAction(aksiName)
+	if !ok || aksiDef.HandlerBaca == nil {
+		return AsistenResponse{}, false
+	}
+	if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
+		return AsistenResponse{Status: "ditolak", Aksi: aksiName, Pesan: "Maaf, akun Anda tidak memiliki izin untuk aksi ini."}, true
+	}
+	resp, statusCode := aksiDef.HandlerBaca(ctx, uc, params, ref)
+	resp.Aksi = aksiName
+	CatatLogAsisten(uc.AdminID, uc.Kanal, cmd, aksiName, resp.Status, statusCode, truncateStr(resp.Pesan, 300))
+	return resp, true
 }
 
 func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, params map[string]interface{}, ref ReferenceData, logInput, transkrip string) AsistenResponse {
@@ -266,11 +348,7 @@ func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, p
 		return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: transkrip, Pesan: prep.Message}
 	}
 	if prep.NeedsInput {
-		draftParams := prep.DraftParams
-		if draftParams == nil {
-			draftParams = params
-		}
-		SaveDraft(database.DB, uc, aksiDef.Nama, draftParams, prep.MissingFields, time.Now())
+		SaveDraft(database.DB, uc, aksiDef.Nama, prep, params, time.Now())
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "draf", 0, truncateStr(prep.Message, 300))
 		return AsistenResponse{
 			Status:    "draf",
@@ -281,7 +359,11 @@ func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, p
 		}
 	}
 	if prep.Ready {
-		pendingID, err := SavePendingPreview(database.DB, uc, aksiDef.Nama, prep, time.Now())
+		origParams := params
+		if prep.DraftParams != nil {
+			origParams = prep.DraftParams
+		}
+		pendingID, err := SavePendingPreview(database.DB, uc, aksiDef.Nama, prep, origParams, time.Now())
 		if err != nil {
 			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "gagal", 500, err.Error())
 			return AsistenResponse{Status: "gagal", Aksi: aksiDef.Nama, Transkrip: transkrip, Pesan: "Gagal menyiapkan pratinjau konfirmasi."}

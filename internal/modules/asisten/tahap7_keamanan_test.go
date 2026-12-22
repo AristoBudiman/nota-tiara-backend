@@ -84,7 +84,7 @@ func TestTahap7KeamananKomprehensif(t *testing.T) {
 		Ready: true, Method: http.MethodPost, Path: "/api/kas",
 		PayloadBody: map[string]interface{}{"nominal": 1000},
 		PreviewText: "uji",
-	}, time.Now())
+	}, nil, time.Now())
 	if err != nil {
 		t.Fatalf("gagal buat pending uji #6: %v", err)
 	}

@@ -81,7 +81,7 @@ func resolveNotaTarget(ctx context.Context, uc UserContext, params map[string]in
 			if len(amb) > 0 {
 				btns := make([]TombolPilihan, 0, len(amb))
 				for _, t := range amb {
-					btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "toko:" + t.NamaToko})
+					btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("toko_id:%d", t.ID)})
 				}
 				return nil, &WritePrepareResult{
 					NeedsInput:    true,
@@ -249,7 +249,7 @@ func prepareBuatNota(ctx context.Context, uc UserContext, params map[string]inte
 		if len(ambToko) > 0 {
 			btns := make([]TombolPilihan, 0, len(ambToko))
 			for _, t := range ambToko {
-				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "toko:" + t.NamaToko})
+				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("toko_id:%d", t.ID)})
 			}
 			return WritePrepareResult{
 				NeedsInput:    true,
@@ -284,7 +284,24 @@ func prepareBuatNota(ctx context.Context, uc UserContext, params map[string]inte
 	var warnings []string
 	var totalKirim, totalRetur float64
 
+	// Normalisasi items ke dalam DraftParams["items"] agar pilihan item ambigu & koreksi selalu menarget index yang tepat
+	normItems := make([]interface{}, 0, len(items))
 	for _, it := range items {
+		m := map[string]interface{}{"barang": it.BarangName}
+		if it.HasKirim {
+			m["banyak_kirim"] = it.BanyakKirim
+		}
+		if it.HasRetur {
+			m["banyak_retur"] = it.BanyakRetur
+		}
+		normItems = append(normItems, m)
+	}
+	normParams := cloneParams(params)
+	normParams["toko"] = toko.NamaToko
+	normParams["tanggal_kirim"] = tgl
+	normParams["items"] = normItems
+
+	for idx, it := range items {
 		if it.BanyakKirim < 0 || it.BanyakRetur < 0 {
 			return WritePrepareResult{Rejected: true, Message: fmt.Sprintf("Jumlah kirim/retur untuk '%s' tidak boleh negatif.", it.BarangName)}
 		}
@@ -294,19 +311,24 @@ func prepareBuatNota(ctx context.Context, uc UserContext, params map[string]inte
 		brg, ambBrg := matchBarangFromRef(it.BarangName, ref)
 		if brg == nil {
 			if len(ambBrg) > 0 {
-				names := make([]string, 0, len(ambBrg))
+				btns := make([]TombolPilihan, 0, len(ambBrg))
 				for _, x := range ambBrg {
-					names = append(names, x.NamaBarang)
+					btns = append(btns, TombolPilihan{Label: x.NamaBarang, Nilai: fmt.Sprintf("pilih_item:%d:%d", idx, x.ID)})
 				}
 				return WritePrepareResult{
 					NeedsInput:    true,
-					Message:       fmt.Sprintf("Barang '%s' mirip dengan beberapa produk (%s). Sebutkan nama barang yang tepat:", it.BarangName, strings.Join(names, ", ")),
-					DraftParams:   params,
+					Message:       fmt.Sprintf("Barang '%s' (item #%d) mirip dengan beberapa produk. Pilih barang yang tepat:", it.BarangName, idx+1),
+					Tombol:        btns,
+					DraftParams:   normParams,
 					MissingFields: []string{"items"},
+					ChoiceKey:     "items",
+					ChoiceIndex:   idx,
+					ChoiceField:   "barang",
 				}
 			}
 			return WritePrepareResult{Rejected: true, Message: fmt.Sprintf("Barang '%s' tidak ditemukan di master barang.", it.BarangName)}
 		}
+		normItems[idx].(map[string]interface{})["barang"] = brg.NamaBarang
 
 		subK := float64(it.BanyakKirim) * brg.HargaDefault
 		subR := float64(it.BanyakRetur) * brg.HargaDefault
@@ -394,6 +416,7 @@ func prepareBuatNota(ctx context.Context, uc UserContext, params map[string]inte
 
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normParams,
 		Method:      http.MethodPost,
 		Path:        "/api/notas",
 		PayloadBody: payload,
@@ -482,26 +505,47 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 		warnings = append(warnings, "⚠️ PERINGATAN: Nota ini berstatus DIBATALKAN.")
 	}
 
-	for _, req := range itemsReq {
+	normEditItems := make([]interface{}, 0, len(itemsReq))
+	for _, rq := range itemsReq {
+		m := map[string]interface{}{"barang": rq.BarangName}
+		if rq.HasKirim {
+			m["banyak_kirim"] = rq.BanyakKirim
+		}
+		if rq.HasRetur {
+			m["banyak_retur"] = rq.BanyakRetur
+		}
+		normEditItems = append(normEditItems, m)
+	}
+	normEditParams := MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID})
+	if len(normEditItems) > 0 {
+		normEditParams["items"] = normEditItems
+	}
+
+	for idx, req := range itemsReq {
 		if (req.HasKirim && req.BanyakKirim < 0) || (req.HasRetur && req.BanyakRetur < 0) {
 			return WritePrepareResult{Rejected: true, Message: fmt.Sprintf("Jumlah kirim/retur '%s' tidak boleh negatif.", req.BarangName)}
 		}
 		brg, ambBrg := matchBarangFromRef(req.BarangName, ref)
 		if brg == nil {
 			if len(ambBrg) > 0 {
-				names := make([]string, 0, len(ambBrg))
+				btns := make([]TombolPilihan, 0, len(ambBrg))
 				for _, x := range ambBrg {
-					names = append(names, x.NamaBarang)
+					btns = append(btns, TombolPilihan{Label: x.NamaBarang, Nilai: fmt.Sprintf("pilih_item:%d:%d", idx, x.ID)})
 				}
 				return WritePrepareResult{
 					NeedsInput:    true,
-					Message:       fmt.Sprintf("Barang '%s' mirip dengan beberapa nama (%s). Sebutkan nama barang yang tepat:", req.BarangName, strings.Join(names, ", ")),
-					DraftParams:   MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID}),
+					Message:       fmt.Sprintf("Barang '%s' (item #%d) mirip dengan beberapa produk. Pilih barang yang tepat:", req.BarangName, idx+1),
+					Tombol:        btns,
+					DraftParams:   normEditParams,
 					MissingFields: []string{"items"},
+					ChoiceKey:     "items",
+					ChoiceIndex:   idx,
+					ChoiceField:   "barang",
 				}
 			}
 			return WritePrepareResult{Rejected: true, Message: fmt.Sprintf("Barang '%s' tidak ditemukan di master barang.", req.BarangName)}
 		}
+		normEditItems[idx].(map[string]interface{})["barang"] = brg.NamaBarang
 
 		foundIdx := -1
 		for i := range details {
@@ -569,10 +613,21 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 	if isLunas {
 		if newTglLunas != "" && IsValidDateYYYYMMDD(newTglLunas) {
 			tglLunasStr = newTglLunas
-		} else if nota.TanggalLunas != nil && len(*nota.TanggalLunas) >= 10 {
+		} else if nota.IsLunas && nota.TanggalLunas != nil && len(*nota.TanggalLunas) >= 10 {
+			// Nota memang sudah lunas sebelumnya; pertahankan tanggal lunas lama
 			tglLunasStr = (*nota.TanggalLunas)[:10]
 		} else {
-			tglLunasStr = TodayWIB()
+			// Perbaikan #6: ubah nota menjadi lunas WAJIB menyebut tanggal lunas — jangan otomatis hari ini!
+			return WritePrepareResult{
+				NeedsInput:    true,
+				Message:       fmt.Sprintf("Nota %s (%s) akan ditandai Lunas. Kapan tanggal pelunasannya?", nota.NoNota, nota.NamaTokoSnapshot),
+				Tombol:        DateLunasQuickButtons(),
+				DraftParams:   normEditParams,
+				MissingFields: []string{"tanggal_lunas"},
+			}
+		}
+		if !nota.IsLunas || (newTglLunas != "" && (nota.TanggalLunas == nil || !strings.HasPrefix(*nota.TanggalLunas, tglLunasStr))) {
+			changes = append(changes, fmt.Sprintf("• Tanggal Lunas: %s", FormatTanggalIndo(tglLunasStr)))
 		}
 	}
 
@@ -634,6 +689,7 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normEditParams,
 		Method:      http.MethodPut,
 		Path:        fmt.Sprintf("/api/notas/%d", nota.ID),
 		PayloadBody: payload,
@@ -641,7 +697,7 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 		PreviewText: pb.String(),
 		Meta: map[string]interface{}{
 			"nota_id":         nota.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID}),
+			"original_params": normEditParams,
 		},
 	}
 }

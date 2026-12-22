@@ -192,7 +192,7 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 			if len(amb) > 0 {
 				btns := make([]TombolPilihan, 0, len(amb))
 				for _, t := range amb {
-					btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "toko:" + t.NamaToko})
+					btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("toko_id:%d", t.ID)})
 				}
 				return WritePrepareResult{
 					NeedsInput: true, Message: "Pilih toko mitra penitipan:", Tombol: btns,
@@ -233,7 +233,16 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 	var lines []string
 	totalBayar := 0.0
 
+	normPOItems := make([]interface{}, 0, len(rawItems))
 	for _, el := range rawItems {
+		if m, ok := el.(map[string]interface{}); ok {
+			normPOItems = append(normPOItems, cloneParams(m))
+		}
+	}
+	normPOParams := cloneParams(params)
+	normPOParams["items"] = normPOItems
+
+	for idx, el := range normPOItems {
 		m, ok := el.(map[string]interface{})
 		if !ok {
 			continue
@@ -250,20 +259,38 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 
 		var bID *uint
 		finalName := name
-		if brg, _ := matchBarangFromRef(name, ref); brg != nil {
+		brg, ambBrg := matchBarangFromRef(name, ref)
+		if brg != nil {
 			idCopy := brg.ID
 			bID = &idCopy
 			finalName = brg.NamaBarang
+			m["barang"] = brg.NamaBarang
 			if !hasHarga {
 				harga = brg.HargaDefault
 				hasHarga = true
+			}
+		} else if len(ambBrg) > 1 && !hasHarga {
+			// Jika mirip beberapa barang master dan harga kustom belum disebut, tanyakan pilihan barang pada index ini
+			btns := make([]TombolPilihan, 0, len(ambBrg))
+			for _, x := range ambBrg {
+				btns = append(btns, TombolPilihan{Label: x.NamaBarang, Nilai: fmt.Sprintf("pilih_item:%d:%d", idx, x.ID)})
+			}
+			return WritePrepareResult{
+				NeedsInput:    true,
+				Message:       fmt.Sprintf("Barang '%s' (item #%d) mirip dengan beberapa produk master. Pilih barang yang tepat:", name, idx+1),
+				Tombol:        btns,
+				DraftParams:   normPOParams,
+				MissingFields: []string{"items"},
+				ChoiceKey:     "items",
+				ChoiceIndex:   idx,
+				ChoiceField:   "barang",
 			}
 		}
 		if !hasHarga || harga <= 0 {
 			return WritePrepareResult{
 				NeedsInput:    true,
 				Message:       fmt.Sprintf("Harga satuan untuk barang '%s' belum disebut. Berapa harga per pcs-nya?", finalName),
-				DraftParams:   params,
+				DraftParams:   normPOParams,
 				MissingFields: []string{"harga_jual"},
 			}
 		}
@@ -316,6 +343,7 @@ func prepareBuatPesanan(ctx context.Context, uc UserContext, params map[string]i
 
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normPOParams,
 		Method:      http.MethodPost,
 		Path:        "/api/pesanan",
 		PayloadBody: payload,
@@ -594,7 +622,7 @@ func prepareUbahToko(_ context.Context, _ UserContext, params map[string]interfa
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, t := range amb {
-				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "toko:" + t.NamaToko})
+				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("toko_id:%d", t.ID)})
 			}
 			return WritePrepareResult{NeedsInput: true, Message: "Pilih toko yang ingin diubah:", Tombol: btns, DraftParams: params, MissingFields: []string{"toko"}}
 		}
@@ -694,7 +722,7 @@ func prepareUbahBarang(ctx context.Context, uc UserContext, params map[string]in
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, b := range amb {
-				btns = append(btns, TombolPilihan{Label: b.NamaBarang, Nilai: "barang:" + b.NamaBarang})
+				btns = append(btns, TombolPilihan{Label: b.NamaBarang, Nilai: fmt.Sprintf("barang_id:%d", b.ID)})
 			}
 			return WritePrepareResult{NeedsInput: true, Message: "Pilih barang yang ingin diubah:", Tombol: btns, DraftParams: params, MissingFields: []string{"barang"}}
 		}
@@ -821,7 +849,7 @@ func prepareUbahBahan(_ context.Context, _ UserContext, params map[string]interf
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, b := range amb {
-				btns = append(btns, TombolPilihan{Label: b.NamaBahan, Nilai: "bahan:" + b.NamaBahan})
+				btns = append(btns, TombolPilihan{Label: b.NamaBahan, Nilai: fmt.Sprintf("bahan_id:%d", b.ID)})
 			}
 			return WritePrepareResult{NeedsInput: true, Message: "Pilih bahan yang ingin diubah:", Tombol: btns, DraftParams: params, MissingFields: []string{"bahan"}}
 		}
@@ -900,7 +928,7 @@ func prepareTambahSatuan(_ context.Context, _ UserContext, params map[string]int
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, b := range amb {
-				btns = append(btns, TombolPilihan{Label: b.NamaBahan, Nilai: "bahan:" + b.NamaBahan})
+				btns = append(btns, TombolPilihan{Label: b.NamaBahan, Nilai: fmt.Sprintf("bahan_id:%d", b.ID)})
 			}
 			return WritePrepareResult{NeedsInput: true, Message: "Pilih bahan untuk satuan baru:", Tombol: btns, DraftParams: params, MissingFields: []string{"bahan"}}
 		}

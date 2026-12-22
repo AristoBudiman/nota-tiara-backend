@@ -125,7 +125,7 @@ func handleBacaNotas(ctx context.Context, uc UserContext, params map[string]inte
 		} else if len(amb) > 1 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, t := range amb {
-				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "Lihat nota toko " + t.NamaToko})
+				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("baca:notas:toko:%d", t.ID)})
 			}
 			return AsistenResponse{
 				Status: "tanya_balik",
@@ -448,7 +448,7 @@ func handleBacaRangkumanPerToko(ctx context.Context, uc UserContext, params map[
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, t := range amb {
-				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "Rangkuman toko " + t.NamaToko})
+				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("baca:rangkuman_toko:%d", t.ID)})
 			}
 			return AsistenResponse{Status: "tanya_balik", Pesan: fmt.Sprintf("Toko '%s' mirip dengan beberapa nama. Pilih salah satu:", tokoQ), Tombol: btns}, 200
 		}
@@ -522,7 +522,7 @@ func handleBacaKunjunganToko(ctx context.Context, uc UserContext, params map[str
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, t := range amb {
-				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: "Cek kunjungan toko " + t.NamaToko})
+				btns = append(btns, TombolPilihan{Label: t.NamaToko, Nilai: fmt.Sprintf("baca:kunjungan:%d", t.ID)})
 			}
 			return AsistenResponse{Status: "tanya_balik", Pesan: "Pilih toko yang dimaksud:", Tombol: btns}, 200
 		}
@@ -995,7 +995,7 @@ func handleBacaBahan(ctx context.Context, uc UserContext, params map[string]inte
 		if len(amb) > 0 {
 			btns := make([]TombolPilihan, 0, len(amb))
 			for _, x := range amb {
-				btns = append(btns, TombolPilihan{Label: x.NamaBahan, Nilai: "Cek stok bahan " + x.NamaBahan})
+				btns = append(btns, TombolPilihan{Label: x.NamaBahan, Nilai: fmt.Sprintf("baca:bahan:%d", x.ID)})
 			}
 			return AsistenResponse{Status: "tanya_balik", Pesan: fmt.Sprintf("Ada beberapa bahan mirip '%s'. Pilih yang mana?", bahanQ), Tombol: btns}, 200
 		}

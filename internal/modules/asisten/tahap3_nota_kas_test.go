@@ -302,11 +302,18 @@ func TestTahap3NotaKasIntegration(t *testing.T) {
 	// 4a. ENABLE_KAS_SYNC = true
 	setKasSync(t, true)
 	saldo0 := getMasterKasSaldo(t)
-	// Lunasi
-	r4LunP := runIntent("Lunasi nota "+afterRetur.NoNota, &GeminiIntentResult{
+	// Lunasi (Perbaikan #6: wajib menyertakan tanggal_lunas, dan cek pratinjau menampilkannya)
+	r4LunAsk := runIntent("Lunasi nota "+afterRetur.NoNota, &GeminiIntentResult{
 		Aksi:   "tulis_ubah_nota",
 		Params: map[string]interface{}{"nota_id": afterRetur.ID, "is_lunas": true},
 	})
+	if r4LunAsk.Status != "draf" || !strings.Contains(strings.ToLower(r4LunAsk.Pesan), "tanggal pelunasan") {
+		t.Fatalf("S4a lunasi tanpa tanggal_lunas harus menanyakan tanggal lunas: %+v", r4LunAsk)
+	}
+	r4LunP := HandleAsistenInput(ctx, uc, "tanggal_lunas 2026-08-12", nil, "")
+	if r4LunP.Status != "dipratinjau" || !strings.Contains(r4LunP.Pesan, "Tanggal Lunas") {
+		t.Fatalf("S4a pratinjau lunasi harus menampilkan Tanggal Lunas: %+v", r4LunP)
+	}
 	r4LunS := HandleKonfirmasi(ctx, uc, r4LunP.PendingID, "simpan")
 	if r4LunS.Status != "disimpan" {
 		t.Fatalf("S4a lunasi gagal: %+v", r4LunS)
@@ -345,9 +352,9 @@ func TestTahap3NotaKasIntegration(t *testing.T) {
 	// 4b. ENABLE_KAS_SYNC = false pada notaLangsung
 	setKasSync(t, false)
 	saldoOff0 := getMasterKasSaldo(t)
-	r4OffLunP := runIntent("Lunasi nota "+notaLangsung.NoNota, &GeminiIntentResult{
+	r4OffLunP := runIntent("Lunasi nota "+notaLangsung.NoNota+" tanggal 2026-08-12", &GeminiIntentResult{
 		Aksi:   "tulis_ubah_nota",
-		Params: map[string]interface{}{"nota_id": notaLangsung.ID, "is_lunas": true},
+		Params: map[string]interface{}{"nota_id": notaLangsung.ID, "is_lunas": true, "tanggal_lunas": "2026-08-12"},
 	})
 	r4OffLunS := HandleKonfirmasi(ctx, uc, r4OffLunP.PendingID, "simpan")
 	if r4OffLunS.Status != "disimpan" {
