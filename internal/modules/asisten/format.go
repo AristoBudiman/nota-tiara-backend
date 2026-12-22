@@ -297,6 +297,12 @@ func getParamString(params map[string]interface{}, keys ...string) string {
 				return strconv.FormatFloat(val, 'f', -1, 64)
 			case int:
 				return strconv.Itoa(val)
+			case uint:
+				return strconv.FormatUint(uint64(val), 10)
+			case uint64:
+				return strconv.FormatUint(val, 10)
+			case int64:
+				return strconv.FormatInt(val, 10)
 			case bool:
 				if val {
 					return "true"
@@ -320,6 +326,10 @@ func getParamFloat(params map[string]interface{}, keys ...string) (float64, bool
 		case int:
 			return float64(val), true
 		case int64:
+			return float64(val), true
+		case uint:
+			return float64(val), true
+		case uint64:
 			return float64(val), true
 		case string:
 			s := strings.TrimSpace(val)

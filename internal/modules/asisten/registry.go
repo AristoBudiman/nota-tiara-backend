@@ -16,6 +16,9 @@ type AksiDef struct {
 	PermissionsAny []string // Kosong = cukup login; terisi = butuh salah satu permission (Superadmin selalu lolos)
 	Route          string
 	HandlerBaca    AksiHandlerBaca
+	PrepareTulis   AksiHandlerTulisPrepare
+	RecheckTulis   AksiHandlerTulisRecheck
+	AfterSaveTulis AksiHandlerTulisAfterSave
 }
 
 // UserHasPermission memeriksa apakah pemakai punya permission tertentu (Superadmin selalu lolos sesuai middleware).
@@ -442,5 +445,93 @@ func initRegistry() {
 		PermissionsAny: []string{"manage_nota_pesanan"},
 		Route:          "GET /api/export/catatan-pesanan",
 		HandlerBaca:    handleExportCatatanPesanan,
+	})
+
+	// === KELOMPOK B: AKSI TULIS (NOTA REGULER & KAS) ===
+	registerAksi(AksiDef{
+		Nama:           "tulis_buat_nota",
+		Jenis:          "tulis",
+		Label:          "Buat nota reguler baru",
+		Deskripsi:      "Membuat nota pengiriman reguler baru untuk toko mitra. JANGAN mengisi tanggal_kirim jika pengguna tidak menyebut tanggal/hari ini/kemarin.",
+		ParamSchema:    `{"toko": "nama toko wajib", "tanggal_kirim": "YYYY-MM-DD wajib (hanya isi jika disebut pengguna)", "items": [{"barang": "nama barang", "banyak_kirim": 10, "banyak_retur": 0}], "is_lunas": "bool opsional", "total_diskon": "angka opsional", "total_voucher": "angka opsional"}`,
+		PermissionsAny: []string{"manage_nota_jual"},
+		Route:          "POST /api/notas",
+		PrepareTulis:   prepareBuatNota,
+		AfterSaveTulis: afterSaveBuatNota,
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_ubah_nota",
+		Jenis:          "tulis",
+		Label:          "Ubah nota reguler (retur, qty, lunas, diskon, voucher)",
+		Deskripsi:      "Mengubah nota reguler yang sudah ada (misal input retur barang, ubah qty kirim, tandai lunas/belum lunas, ubah diskon/voucher/status).",
+		ParamSchema:    `{"nota_id": "angka opsional", "no_nota": "string opsional", "toko": "nama toko opsional", "tanggal": "YYYY-MM-DD opsional", "items": [{"barang": "nama barang", "banyak_kirim": "opsional", "banyak_retur": "opsional"}], "is_lunas": "bool opsional", "tanggal_lunas": "YYYY-MM-DD opsional", "status": "KIRIM|SELESAI opsional", "total_diskon": "angka opsional", "total_voucher": "angka opsional"}`,
+		PermissionsAny: []string{"manage_nota_jual"},
+		Route:          "PUT /api/notas/:id",
+		PrepareTulis:   prepareUbahNota,
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckNotaByMeta(ctx, uc, meta, ref, prepareUbahNota)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveNotaByMeta(ctx, uc, apiResp, meta, "diperbarui")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_batal_nota",
+		Jenis:          "tulis",
+		Label:          "Batalkan nota reguler",
+		Deskripsi:      "Membatalkan nota reguler (status menjadi DIBATALKAN dan menarik kas bila sudah lunas).",
+		ParamSchema:    `{"nota_id": "angka opsional", "no_nota": "string opsional", "toko": "nama toko opsional", "tanggal": "YYYY-MM-DD opsional"}`,
+		PermissionsAny: []string{"manage_nota_jual"},
+		Route:          "PUT /api/notas/:id/batal",
+		PrepareTulis:   prepareBatalNota,
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckNotaByMeta(ctx, uc, meta, ref, prepareBatalNota)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveNotaByMeta(ctx, uc, apiResp, meta, "dibatalkan")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_pulihkan_nota",
+		Jenis:          "tulis",
+		Label:          "Pulihkan nota reguler",
+		Deskripsi:      "Memulihkan nota reguler yang sebelumnya dibatalkan.",
+		ParamSchema:    `{"nota_id": "angka opsional", "no_nota": "string opsional", "toko": "nama toko opsional", "tanggal": "YYYY-MM-DD opsional"}`,
+		PermissionsAny: []string{"manage_nota_jual"},
+		Route:          "PUT /api/notas/:id/pulihkan",
+		PrepareTulis:   preparePulihkanNota,
+		RecheckTulis: func(ctx context.Context, uc UserContext, meta map[string]interface{}, ref ReferenceData) (string, *WritePrepareResult, error) {
+			return recheckNotaByMeta(ctx, uc, meta, ref, preparePulihkanNota)
+		},
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveNotaByMeta(ctx, uc, apiResp, meta, "dipulihkan")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_catat_kas",
+		Jenis:          "tulis",
+		Label:          "Catat transaksi kas masuk/keluar",
+		Deskripsi:      "Mencatat transaksi kas manual. Wajib lengkap: jenis (MASUK/KELUAR), kategori (RUMAH_TANGGA/GAJIAN/KASBON/BAHAN/REGULER/PESANAN/SALDO_AWAL), nominal, tanggal (JANGAN diisi jika tidak disebut), keterangan.",
+		ParamSchema:    `{"jenis": "MASUK|KELUAR wajib", "kategori": "RUMAH_TANGGA|GAJIAN|KASBON|BAHAN|REGULER|PESANAN|SALDO_AWAL wajib", "nominal": "angka > 0 wajib", "tanggal": "YYYY-MM-DD wajib (hanya isi jika disebut)", "keterangan": "string wajib", "no_nota_ref": "string opsional"}`,
+		PermissionsAny: []string{"manage_kas"},
+		Route:          "POST /api/kas",
+		PrepareTulis:   prepareCatatKas,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveKas(ctx, uc, apiResp, meta, "dicatat")
+		},
+	})
+	registerAksi(AksiDef{
+		Nama:           "tulis_hapus_kas",
+		Jenis:          "tulis",
+		Label:          "Hapus transaksi kas",
+		Deskripsi:      "Menghapus catatan transaksi kas tertentu dan menyesuaikan saldo kembali.",
+		ParamSchema:    `{"kas_id": "angka opsional", "tanggal": "YYYY-MM-DD opsional", "keterangan": "string opsional", "nominal": "angka opsional"}`,
+		PermissionsAny: []string{"manage_kas"},
+		Route:          "DELETE /api/kas/:id",
+		PrepareTulis:   prepareHapusKas,
+		RecheckTulis:   recheckHapusKas,
+		AfterSaveTulis: func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string {
+			return afterSaveKas(ctx, uc, apiResp, meta, "dihapus")
+		},
 	})
 }

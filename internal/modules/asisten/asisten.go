@@ -3,6 +3,8 @@ package asisten
 import (
 	"backend/internal/database"
 	"context"
+	"encoding/json"
+	"fmt"
 	"log"
 	"strings"
 	"sync"
@@ -136,15 +138,53 @@ func startTelegramPolling(cfg Config) {
 
 // HandleAsistenInput adalah otak utama asisten yang dipakai bersama oleh kanal web dan Telegram.
 func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioBytes []byte, audioMime string) AsistenResponse {
-	if geminiClient == nil {
+	now := time.Now()
+	trimmed := strings.TrimSpace(text)
+
+	// Cek apakah pengguna sedang memiliki draf aktif (status="draf", 15 menit)
+	_, activeDraft := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, now)
+	if activeDraft != nil && len(audioBytes) == 0 {
+		if IsCancelPhrase(trimmed) {
+			CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+			msg := "Draf dibatalkan. Tidak ada data yang disimpan."
+			CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, activeDraft.Aksi, "dibatalkan", 0, msg)
+			return AsistenResponse{Status: "dibatalkan", Aksi: activeDraft.Aksi, Pesan: msg}
+		}
+		if strings.Contains(strings.ToLower(trimmed), "tanggal lain") {
+			return AsistenResponse{
+				Status: "draf",
+				Aksi:   activeDraft.Aksi,
+				Pesan:  "Silakan ketik tanggal yang diinginkan (format YYYY-MM-DD, misalnya 2026-08-10).",
+			}
+		}
+		if mergedParams, ok := TryQuickMergeDraft(activeDraft, trimmed); ok {
+			if aksiDef, exists := GetAction(activeDraft.Aksi); exists && aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
+				if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
+					CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+					return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Pesan: "Maaf, akun Anda tidak memiliki izin untuk aksi ini."}
+				}
+				ref := FetchReferenceData(ctx, uc)
+				return executeWritePrepare(ctx, uc, aksiDef, mergedParams, ref, trimmed, "")
+			}
+		}
+	}
+
+	parser := getIntentParser()
+	if parser == nil {
 		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
 	}
 
 	allowed := FilterActionsForUser(uc.Role, uc.Permissions)
 	ref := FetchReferenceData(ctx, uc)
-	systemPrompt := BuildSystemPrompt(allowed, ref, "")
 
-	intent, err := geminiClient.ParseIntent(ctx, systemPrompt, text, audioBytes, audioMime)
+	draftCtxStr := ""
+	if activeDraft != nil {
+		b, _ := json.Marshal(activeDraft)
+		draftCtxStr = fmt.Sprintf("Draf aktif: %s", string(b))
+	}
+	systemPrompt := BuildSystemPrompt(allowed, ref, draftCtxStr)
+
+	intent, err := parser.ParseIntent(ctx, systemPrompt, text, audioBytes, audioMime)
 	if err != nil {
 		CatatLogAsisten(uc.AdminID, uc.Kanal, text, "", "gagal", 0, err.Error())
 		return AsistenResponse{Status: "gagal", Pesan: "Asisten sedang sibuk, coba lagi sebentar atau input lewat aplikasi."}
@@ -153,6 +193,13 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	logInput := text
 	if logInput == "" && intent.Transkrip != "" {
 		logInput = intent.Transkrip
+	}
+
+	if intent.Aksi == "batal_draf" {
+		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+		msg := "Draf dibatalkan. Tidak ada data yang disimpan."
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, "batal_draf", "dibatalkan", 0, msg)
+		return AsistenResponse{Status: "dibatalkan", Aksi: "batal_draf", Transkrip: intent.Transkrip, Pesan: msg}
 	}
 
 	if intent.Aksi == "ditolak_kelompok_c" {
@@ -200,15 +247,55 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		return resp
 	}
 
-	msg := "Aksi tulis akan diaktifkan pada tahap berikutnya."
+	if aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
+		params := intent.Params
+		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
+			params = MergeDraftParams(activeDraft.Params, intent.Params)
+		}
+		return executeWritePrepare(ctx, uc, aksiDef, params, ref, logInput, intent.Transkrip)
+	}
+
+	msg := "Maaf, aksi ini belum tersedia."
 	return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
 }
 
-func HandleKonfirmasi(ctx context.Context, uc UserContext, pendingID string, aksi string) AsistenResponse {
-	return AsistenResponse{
-		Status: "ditolak",
-		Pesan:  "Konfirmasi belum ditemukan.",
+func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, params map[string]interface{}, ref ReferenceData, logInput, transkrip string) AsistenResponse {
+	prep := aksiDef.PrepareTulis(ctx, uc, params, ref)
+	if prep.Rejected {
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "ditolak", 400, prep.Message)
+		return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: transkrip, Pesan: prep.Message}
 	}
+	if prep.NeedsInput {
+		draftParams := prep.DraftParams
+		if draftParams == nil {
+			draftParams = params
+		}
+		SaveDraft(database.DB, uc, aksiDef.Nama, draftParams, prep.MissingFields, time.Now())
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "draf", 0, truncateStr(prep.Message, 300))
+		return AsistenResponse{
+			Status:    "draf",
+			Aksi:      aksiDef.Nama,
+			Transkrip: transkrip,
+			Pesan:     prep.Message,
+			Tombol:    prep.Tombol,
+		}
+	}
+	if prep.Ready {
+		pendingID, err := SavePendingPreview(database.DB, uc, aksiDef.Nama, prep, time.Now())
+		if err != nil {
+			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "gagal", 500, err.Error())
+			return AsistenResponse{Status: "gagal", Aksi: aksiDef.Nama, Transkrip: transkrip, Pesan: "Gagal menyiapkan pratinjau konfirmasi."}
+		}
+		CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "dipratinjau", 0, truncateStr(prep.PreviewText, 300))
+		return AsistenResponse{
+			Status:    "dipratinjau",
+			Aksi:      aksiDef.Nama,
+			Transkrip: transkrip,
+			PendingID: pendingID,
+			Pesan:     prep.PreviewText,
+		}
+	}
+	return AsistenResponse{Status: "gagal", Aksi: aksiDef.Nama, Transkrip: transkrip, Pesan: "Gagal memproses permintaan."}
 }
 
 func BuildBantuanText(role string, permissions []string) string {
