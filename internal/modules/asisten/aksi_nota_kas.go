@@ -493,11 +493,12 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 	newTgl := getParamString(params, "tanggal_kirim_baru")
 	newTglLunas := getParamString(params, "tanggal_lunas")
 
+	notaTgl := normalizeDateOnly(nota.TanggalKirim)
 	if len(itemsReq) == 0 && !hasLunas && newStatus == "" && !hasDiskon && !hasVoucher && newTgl == "" {
 		return WritePrepareResult{
 			NeedsInput:    true,
 			Message:       fmt.Sprintf("Perubahan apa yang ingin dilakukan pada nota %s (%s)? (misal: ubah retur/qty barang, tandai lunas, ubah diskon/voucher, atau ubah status).", nota.NoNota, nota.NamaTokoSnapshot),
-			DraftParams:   MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID, "no_nota": nota.NoNota, "toko": nota.NamaTokoSnapshot}),
+			DraftParams:   MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID, "no_nota": nota.NoNota, "toko": nota.NamaTokoSnapshot, "tanggal": notaTgl}),
 			MissingFields: []string{"perubahan"},
 		}
 	}
@@ -549,6 +550,7 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 		"nota_id": nota.ID,
 		"no_nota": nota.NoNota,
 		"toko":    nota.NamaTokoSnapshot,
+		"tanggal": notaTgl,
 	})
 	if len(normEditItems) > 0 {
 		normEditParams["items"] = normEditItems
@@ -810,6 +812,7 @@ func prepareBatalNota(ctx context.Context, uc UserContext, params map[string]int
 		"nota_id": nota.ID,
 		"no_nota": nota.NoNota,
 		"toko":    nota.NamaTokoSnapshot,
+		"tanggal": normalizeDateOnly(nota.TanggalKirim),
 	})
 	return WritePrepareResult{
 		Ready:       true,
@@ -848,6 +851,7 @@ func preparePulihkanNota(ctx context.Context, uc UserContext, params map[string]
 		"nota_id": nota.ID,
 		"no_nota": nota.NoNota,
 		"toko":    nota.NamaTokoSnapshot,
+		"tanggal": normalizeDateOnly(nota.TanggalKirim),
 	})
 	return WritePrepareResult{
 		Ready:       true,
@@ -1173,8 +1177,13 @@ func prepareHapusKas(ctx context.Context, uc UserContext, params map[string]inte
 	msg := fmt.Sprintf("Pratinjau Hapus Transaksi Kas #%d:\n• Tanggal: %s\n• Jenis: %s | Kategori: %s\n• Nominal: %s\n• Keterangan: %s\n• Dampak Saldo Kas: %s → %s\n\nSilakan klik Simpan untuk menghapus atau Batal.",
 		target.ID, FormatTanggalIndo(target.Tanggal), target.Jenis, target.Kategori, FormatRupiah(target.Nominal), target.Keterangan, FormatRupiah(saldo), FormatRupiah(saldoBaru))
 
+	normHapusKas := MergeDraftParams(params, map[string]interface{}{
+		"kas_id":  target.ID,
+		"tanggal": normalizeDateOnly(target.Tanggal),
+	})
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normHapusKas,
 		Method:      http.MethodDelete,
 		Path:        fmt.Sprintf("/api/kas/%d", target.ID),
 		PayloadBody: nil,
@@ -1182,7 +1191,7 @@ func prepareHapusKas(ctx context.Context, uc UserContext, params map[string]inte
 		PreviewText: msg,
 		Meta: map[string]interface{}{
 			"kas_id":          target.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"kas_id": target.ID}),
+			"original_params": normHapusKas,
 		},
 	}
 }

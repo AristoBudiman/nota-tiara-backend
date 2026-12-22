@@ -398,11 +398,12 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 	newVoucher, hasVoucher := getParamFloat(params, "total_voucher", "voucher")
 	newTgl := getParamString(params, "tanggal_kirim_baru")
 
+	poTgl := normalizeDateOnly(po.TanggalKirim)
 	if newNama == "" && newStatus == "" && !hasLunas && !hasDP && !hasOngkir && !hasVoucher && newTgl == "" {
 		return WritePrepareResult{
 			NeedsInput:    true,
 			Message:       fmt.Sprintf("Bagian apa dari pesanan %s (%s) yang ingin diubah? (misal: status, lunas, DP, ongkir, voucher, atau nama pemesan).", po.NoNota, po.NamaPemesan),
-			DraftParams:   MergeDraftParams(params, map[string]interface{}{"pesanan_id": po.ID}),
+			DraftParams:   MergeDraftParams(params, map[string]interface{}{"pesanan_id": po.ID, "no_nota": po.NoNota, "nama_pemesan": po.NamaPemesan, "tanggal": poTgl}),
 			MissingFields: []string{"perubahan"},
 		}
 	}
@@ -504,6 +505,7 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 		"pesanan_id":   po.ID,
 		"no_nota":      po.NoNota,
 		"nama_pemesan": po.NamaPemesan,
+		"tanggal":      poTgl,
 	})
 	return WritePrepareResult{
 		Ready:       true,
@@ -535,6 +537,7 @@ func prepareBatalPulihkanPesanan(ctx context.Context, uc UserContext, params map
 		"pesanan_id":   po.ID,
 		"no_nota":      po.NoNota,
 		"nama_pemesan": po.NamaPemesan,
+		"tanggal":      normalizeDateOnly(po.TanggalKirim),
 	})
 	return WritePrepareResult{
 		Ready:       true,

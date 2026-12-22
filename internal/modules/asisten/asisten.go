@@ -227,6 +227,19 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		logInput = intent.Transkrip
 	}
 
+	// Perbaikan 3: jawaban suara untuk draf yang sedang menunggu pilihan ambigu (toko/barang/bahan/resep/pemesan/nota)
+	if activeDraft != nil && len(audioBytes) > 0 && intent.Transkrip != "" {
+		if mergedParams, ok := TryQuickMergeDraft(activeDraft, intent.Transkrip, ref); ok {
+			if aksiDef, exists := GetAction(activeDraft.Aksi); exists && aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
+				if !UserHasAccess(aksiDef, uc.Role, uc.Permissions) {
+					CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+					return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: "Maaf, akun Anda tidak memiliki izin untuk aksi ini."}
+				}
+				return executeWritePrepare(ctx, uc, aksiDef, mergedParams, ref, logInput, intent.Transkrip)
+			}
+		}
+	}
+
 	if intent.Aksi == "batal_draf" {
 		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
 		CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
@@ -283,16 +296,45 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	if aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
 		params := cloneParams(intent.Params)
 		var ctxParams map[string]interface{}
+		var matchingDraft *DraftPayload
 		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
 			ctxParams = activeDraft.Params
+			matchingDraft = activeDraft
 		} else if activePreview != nil && activePreview.Aksi == aksiDef.Nama && activePreview.OriginalParams != nil {
 			ctxParams = activePreview.OriginalParams
 		}
 		if ctxParams != nil {
-			if shouldMerge, explicitTargetCorr := ShouldMergeWithContext(aksiDef.Nama, ctxParams, params, intent, trimmed, ref); shouldMerge {
-				params = MergeCorrectionParamsWithText(aksiDef.Nama, ctxParams, params, trimmed, ref, explicitTargetCorr)
+			effectiveText := trimmed
+			if effectiveText == "" {
+				effectiveText = strings.TrimSpace(intent.Transkrip)
+			}
+			if shouldMerge, explicitTargetCorr := ShouldMergeWithContextForDraft(aksiDef.Nama, matchingDraft, ctxParams, params, intent, effectiveText, ref); shouldMerge {
+				mergeRes := MergeCorrectionWithResult(aksiDef.Nama, matchingDraft, ctxParams, params, effectiveText, ref, explicitTargetCorr)
+				if mergeRes.Ambiguous {
+					prepAmb := WritePrepareResult{
+						NeedsInput:        true,
+						Message:           mergeRes.AmbiguousMsg,
+						Tombol:            mergeRes.AmbiguousBtns,
+						DraftParams:       mergeRes.Params,
+						MissingFields:     []string{"items"},
+						ChoiceKey:         "koreksi_item",
+						ChoiceField:       mergeRes.TargetKey,
+						PendingItemPatch:  mergeRes.AmbiguousPatch,
+						PendingItemRemove: mergeRes.AmbiguousRem,
+					}
+					SaveDraft(database.DB, uc, aksiDef.Nama, prepAmb, mergeRes.Params, time.Now())
+					CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "draf", 0, truncateStr(mergeRes.AmbiguousMsg, 300))
+					return AsistenResponse{
+						Status:    "draf",
+						Aksi:      aksiDef.Nama,
+						Transkrip: intent.Transkrip,
+						Pesan:     mergeRes.AmbiguousMsg,
+						Tombol:    mergeRes.AmbiguousBtns,
+					}
+				}
+				params = mergeRes.Params
 			} else {
-				// Permintaan baru: jangan bawa ID target lama jika Gemini tidak sengaja menyalinnya dari konteks lama
+				// Permintaan baru: jangan bawa ID/no_nota target lama jika Gemini tidak sengaja menyalinnya dari konteks lama
 				stripConflictingOldIDs(aksiDef.Nama, ctxParams, params, ref)
 			}
 		}

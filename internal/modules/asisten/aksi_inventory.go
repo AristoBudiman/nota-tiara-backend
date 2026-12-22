@@ -466,7 +466,7 @@ func prepareUbahStatusPembelian(ctx context.Context, uc UserContext, params map[
 	if early != nil {
 		return *early
 	}
-	normParams := MergeDraftParams(params, map[string]interface{}{"pembelian_id": target.ID})
+	normParams := MergeDraftParams(params, map[string]interface{}{"pembelian_id": target.ID, "tanggal": normalizeDateOnly(target.Tanggal)})
 
 	isLunas, hasLunas := getParamBool(params, "is_lunas", "lunas")
 	if !hasLunas {
@@ -532,7 +532,7 @@ func prepareHapusPulihkanPembelian(ctx context.Context, uc UserContext, params m
 	if early != nil {
 		return *early
 	}
-	normParams := MergeDraftParams(params, map[string]interface{}{"pembelian_id": target.ID})
+	normParams := MergeDraftParams(params, map[string]interface{}{"pembelian_id": target.ID, "tanggal": normalizeDateOnly(target.Tanggal)})
 
 	stLunas := "Belum Lunas"
 	if target.IsLunas {
@@ -1417,7 +1417,7 @@ func prepareHapusPecahBarang(ctx context.Context, uc UserContext, params map[str
 	for _, d := range target.Details {
 		hasilLines = append(hasilLines, fmt.Sprintf("• %s: -%s %s (ditarik kembali)", d.BahanHasil.NamaBahan, FormatAngka(d.QtyHasil), d.BahanHasil.Satuan))
 	}
-	normParams := MergeDraftParams(params, map[string]interface{}{"pecah_id": target.ID})
+	normParams := MergeDraftParams(params, map[string]interface{}{"pecah_id": target.ID, "tanggal": normalizeDateOnly(target.Tanggal)})
 	msg := fmt.Sprintf("Pratinjau Hapus Pecah Barang #%d:\n• Tanggal: %s\n• Keterangan: %s\n• Dampak Stok:\n  - Bahan Asal %s: +%s %s (dikembalikan)\n%s\n\nSilakan klik Simpan atau Batal.",
 		target.ID, FormatTanggalIndo(target.Tanggal), target.Keterangan,
 		target.BahanAsal.NamaBahan, FormatAngka(target.QtyAsal), target.BahanAsal.Satuan,

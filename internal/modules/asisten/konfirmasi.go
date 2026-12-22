@@ -38,16 +38,18 @@ func getIntentParser() IntentParser {
 }
 
 type WritePrepareResult struct {
-	Ready         bool
-	NeedsInput    bool
-	Rejected      bool
-	Message       string
-	Tombol        []TombolPilihan
-	DraftParams   map[string]interface{}
-	MissingFields []string
-	ChoiceKey     string // misal "items" atau "hasil"
-	ChoiceIndex   int
-	ChoiceField   string // misal "bahan", "barang", "bahan_hasil"
+	Ready             bool
+	NeedsInput        bool
+	Rejected          bool
+	Message           string
+	Tombol            []TombolPilihan
+	DraftParams       map[string]interface{}
+	MissingFields     []string
+	ChoiceKey         string // misal "items", "hasil", atau "koreksi_item"
+	ChoiceIndex       int
+	ChoiceField       string // misal "bahan", "barang", "bahan_hasil"
+	PendingItemPatch  map[string]interface{}
+	PendingItemRemove bool
 
 	Method      string
 	Path        string
@@ -62,12 +64,15 @@ type AksiHandlerTulisRecheck func(ctx context.Context, uc UserContext, meta map[
 type AksiHandlerTulisAfterSave func(ctx context.Context, uc UserContext, apiResp *InternalAPIResponse, meta map[string]interface{}) string
 
 type DraftPayload struct {
-	Aksi          string                 `json:"aksi"`
-	Params        map[string]interface{} `json:"params"`
-	MissingFields []string               `json:"missing_fields"`
-	ChoiceKey     string                 `json:"choice_key,omitempty"`
-	ChoiceIndex   int                    `json:"choice_index,omitempty"`
-	ChoiceField   string                 `json:"choice_field,omitempty"`
+	Aksi              string                 `json:"aksi"`
+	Params            map[string]interface{} `json:"params"`
+	MissingFields     []string               `json:"missing_fields"`
+	ChoiceKey         string                 `json:"choice_key,omitempty"`
+	ChoiceIndex       int                    `json:"choice_index,omitempty"`
+	ChoiceField       string                 `json:"choice_field,omitempty"`
+	ChoiceOptions     []TombolPilihan        `json:"choice_options,omitempty"`
+	PendingItemPatch  map[string]interface{} `json:"pending_item_patch,omitempty"`
+	PendingItemRemove bool                   `json:"pending_item_remove,omitempty"`
 }
 
 type PendingWritePayload struct {
@@ -225,12 +230,15 @@ func SaveDraft(db *gorm.DB, uc UserContext, aksi string, prep WritePrepareResult
 		params = fallbackParams
 	}
 	dp := DraftPayload{
-		Aksi:          aksi,
-		Params:        params,
-		MissingFields: prep.MissingFields,
-		ChoiceKey:     prep.ChoiceKey,
-		ChoiceIndex:   prep.ChoiceIndex,
-		ChoiceField:   prep.ChoiceField,
+		Aksi:              aksi,
+		Params:            params,
+		MissingFields:     prep.MissingFields,
+		ChoiceKey:         prep.ChoiceKey,
+		ChoiceIndex:       prep.ChoiceIndex,
+		ChoiceField:       prep.ChoiceField,
+		ChoiceOptions:     prep.Tombol,
+		PendingItemPatch:  prep.PendingItemPatch,
+		PendingItemRemove: prep.PendingItemRemove,
 	}
 	b, _ := json.Marshal(dp)
 	id := generateUUID()
@@ -431,6 +439,14 @@ func extractBahanSetFromParams(params map[string]interface{}, ref ReferenceData)
 	return out
 }
 
+func normalizeDateOnly(s string) string {
+	s = strings.TrimSpace(s)
+	if len(s) >= 10 && IsValidDateYYYYMMDD(s[:10]) {
+		return s[:10]
+	}
+	return ""
+}
+
 func hasTargetChanged(aksi string, ctxParams, incoming map[string]interface{}, userText string, ref ReferenceData) bool {
 	// 1. Cek ID numerik eksplisit
 	idKeys := []string{"nota_id", "pesanan_id", "kas_id", "pembelian_id", "masak_id", "matang_id", "rusak_id", "pecah_id", "id"}
@@ -447,6 +463,16 @@ func hasTargetChanged(aksi string, ctxParams, incoming map[string]interface{}, u
 	newToko := getParamString(incoming, "toko", "nama_toko")
 	if oldToko != "" && newToko != "" && normalizeTokoIdentity(oldToko, ref) != normalizeTokoIdentity(newToko, ref) {
 		return true
+	}
+
+	// 2b. Khusus ubah/batal/pulihkan/hapus: tanggal target yang berbeda dari target lama = permintaan baru!
+	// (Mengubah tanggal nota yang sedang dibuat tetap koreksi; tanggal_kirim_baru / tanggal_lunas bukan tanggal pencarian target.)
+	if isModifyOrDeleteAction(aksi) {
+		oldTgl := normalizeDateOnly(getParamString(ctxParams, "tanggal", "tanggal_kirim"))
+		newTgl := normalizeDateOnly(getParamString(incoming, "tanggal", "tanggal_kirim"))
+		if oldTgl != "" && newTgl != "" && oldTgl != newTgl {
+			return true
+		}
 	}
 
 	// 3. Cek nomor nota
@@ -566,7 +592,160 @@ func isNewKasOrPembelianCommand(aksi string, ctxParams, incoming map[string]inte
 // Aturan B1-B3: bawaannya adalah permintaan BARU. Gabungkan HANYA jika Gemini mengembalikan lanjutan=true
 // DAN kode memastikan target tidak berganti (kecuali koreksi target tegas) serta bukan kas/pembelian baru.
 func ShouldMergeWithContext(aksi string, ctxParams, incoming map[string]interface{}, intent *GeminiIntentResult, userText string, ref ReferenceData) (bool, bool) {
-	if intent == nil || !intent.Lanjutan {
+	return ShouldMergeWithContextForDraft(aksi, nil, ctxParams, incoming, intent, userText, ref)
+}
+
+func draftAwaitsField(draft *DraftPayload, fields ...string) bool {
+	if draft == nil {
+		return false
+	}
+	for _, mf := range draft.MissingFields {
+		for _, f := range fields {
+			if mf == f {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func looksLikeNewCompleteCommand(text string) bool {
+	l := strings.ToLower(strings.TrimSpace(text))
+	if l == "" {
+		return false
+	}
+	tokens := strings.Fields(l)
+	prefixes := []string{
+		"buat nota ", "bikin nota ", "mau buat nota ", "nota ",
+		"retur ", "ubah nota ", "edit nota ", "batal nota ", "batalkan nota ", "pulihkan nota ",
+		"buat pesanan ", "pesanan ", "ubah pesanan ", "batal pesanan ",
+		"catat kas", "catet kas", "kas masuk ", "kas keluar ", "kas metu ", "kas mlebu ",
+		"catat pembelian", "catet pembelian", "beli ", "belanja ",
+		"stock opname ", "stok opname ", "opname ",
+		"produksi masak ", "produksi matang ", "barang rusak ", "pecah barang ",
+		"hapus kas ", "hapus pembelian ", "hapus produksi ", "hapus barang rusak ", "hapus pecah ",
+		"tutup buku", "berapa ", "lihat ", "cek stok", "cek kas", "export ",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(l, p) {
+			// Khusus "nota <NoNota>" saat draf sedang menunggu pilihan nota -> bukan perintah baru bila hanya 2 kata (misal "nota NT/...")
+			if p == "nota " && len(tokens) == 2 && strings.Contains(tokens[1], "/") {
+				return false
+			}
+			if len(tokens) >= 3 || strings.HasPrefix(l, "tutup buku") || strings.HasPrefix(l, "cek ") || strings.HasPrefix(l, "berapa ") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// isAnsweringAmbiguousDraftChoice mengecek apakah incoming params menjawab pilihan ambigu yang sedang ditunggu draf aktif
+// (misal draf menunggu pilihan toko dari "berkah", lalu pengguna menjawab "Bakery Berkah Solo").
+func isAnsweringAmbiguousDraftChoice(activeDraft *DraftPayload, incoming map[string]interface{}, userText string) bool {
+	if activeDraft == nil || looksLikeNewCompleteCommand(userText) {
+		return false
+	}
+	if len(incoming) == 0 {
+		return false
+	}
+	// Hitung key non-kosong di incoming
+	nonEmptyKeys := map[string]bool{}
+	for k, v := range incoming {
+		if v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		if arr, ok := v.([]interface{}); ok && len(arr) == 0 {
+			continue
+		}
+		nonEmptyKeys[k] = true
+	}
+	if len(nonEmptyKeys) == 0 {
+		return false
+	}
+
+	// Jika draf sedang menunggu pilihan toko / barang / bahan / resep / pemesan / nota / ID target
+	allowedSet := map[string]bool{}
+	if draftAwaitsField(activeDraft, "toko") {
+		allowedSet["toko"] = true
+		allowedSet["nama_toko"] = true
+	}
+	if draftAwaitsField(activeDraft, "barang") {
+		allowedSet["barang"] = true
+		allowedSet["nama_barang"] = true
+	}
+	if draftAwaitsField(activeDraft, "bahan") {
+		allowedSet["bahan"] = true
+		allowedSet["nama_bahan"] = true
+	}
+	if draftAwaitsField(activeDraft, "bahan_asal") {
+		allowedSet["bahan_asal"] = true
+		allowedSet["bahan"] = true
+		allowedSet["nama_bahan"] = true
+	}
+	if draftAwaitsField(activeDraft, "resep") {
+		allowedSet["resep"] = true
+		allowedSet["nama_resep"] = true
+	}
+	if draftAwaitsField(activeDraft, "nama_pemesan") {
+		allowedSet["nama_pemesan"] = true
+		allowedSet["pemesan"] = true
+	}
+	if draftAwaitsField(activeDraft, "nota", "nota_id") {
+		allowedSet["nota_id"] = true
+		allowedSet["no_nota"] = true
+		allowedSet["toko"] = true
+		allowedSet["nama_toko"] = true
+		allowedSet["tanggal"] = true
+	}
+	if draftAwaitsField(activeDraft, "pesanan_id") {
+		allowedSet["pesanan_id"] = true
+		allowedSet["no_nota"] = true
+		allowedSet["nama_pemesan"] = true
+		allowedSet["pemesan"] = true
+	}
+	if draftAwaitsField(activeDraft, "pembelian_id", "kas_id", "masak_id", "matang_id", "rusak_id", "pecah_id") {
+		for _, k := range []string{"pembelian_id", "kas_id", "masak_id", "matang_id", "rusak_id", "pecah_id", "id"} {
+			allowedSet[k] = true
+		}
+	}
+	if activeDraft.ChoiceKey == "items" || activeDraft.ChoiceKey == "hasil" {
+		allowedSet["items"] = true
+		allowedSet["hasil"] = true
+		allowedSet["barang"] = true
+		allowedSet["nama_barang"] = true
+		allowedSet["bahan"] = true
+		allowedSet["nama_bahan"] = true
+		allowedSet["bahan_hasil"] = true
+	}
+	if len(allowedSet) == 0 {
+		return false
+	}
+
+	// Semua key di incoming harus termasuk dalam field yang sedang ditunggu (bukan perintah baru yang membawa tanggal/items/nominal baru!)
+	for k := range nonEmptyKeys {
+		if !allowedSet[k] {
+			return false
+		}
+	}
+	return true
+}
+
+func ShouldMergeWithContextForDraft(aksi string, activeDraft *DraftPayload, ctxParams, incoming map[string]interface{}, intent *GeminiIntentResult, userText string, ref ReferenceData) (bool, bool) {
+	if intent == nil {
+		return false, false
+	}
+	// Perbaikan 3: bila draf sedang menunggu pilihan ambigu (toko/barang/bahan/resep/pemesan/nota)
+	// dan pengguna menjawab dengan teks/suara yang hanya mengisi pilihan tersebut (bukan perintah lengkap baru),
+	// gabungkan ke draf agar tanggal, items, dan isian lain tetap utuh!
+	if activeDraft != nil && isAnsweringAmbiguousDraftChoice(activeDraft, incoming, userText) {
+		return true, false
+	}
+
+	if !intent.Lanjutan {
 		return false, false
 	}
 	explicitTargetCorr := intent.KoreksiTarget || isExplicitTargetCorrectionPhrase(userText)
@@ -589,17 +768,23 @@ func stripConflictingOldIDs(aksi string, ctxParams, params map[string]interface{
 	if ctxParams == nil || params == nil {
 		return
 	}
+	changed := hasTargetChanged(aksi, ctxParams, params, "", ref)
 	if oldID, ok := getParamInt(ctxParams, "nota_id"); ok && oldID > 0 {
 		if curID, ok2 := getParamInt(params, "nota_id"); ok2 && curID == oldID {
-			if hasTargetChanged(aksi, ctxParams, params, "", ref) || getParamString(params, "toko", "nama_toko", "no_nota") != "" {
+			if changed || getParamString(params, "toko", "nama_toko", "no_nota", "tanggal", "tanggal_kirim") != "" {
 				delete(params, "nota_id")
 				delete(params, "id")
 			}
 		}
 	}
+	if oldNo := getParamString(ctxParams, "no_nota"); oldNo != "" && changed {
+		if curNo := getParamString(params, "no_nota"); curNo != "" && strings.EqualFold(oldNo, curNo) {
+			delete(params, "no_nota")
+		}
+	}
 	if oldID, ok := getParamInt(ctxParams, "pesanan_id"); ok && oldID > 0 {
 		if curID, ok2 := getParamInt(params, "pesanan_id"); ok2 && curID == oldID {
-			if hasTargetChanged(aksi, ctxParams, params, "", ref) || getParamString(params, "nama_pemesan", "pemesan", "no_nota") != "" {
+			if changed || getParamString(params, "nama_pemesan", "pemesan", "no_nota", "tanggal", "tanggal_kirim") != "" {
 				delete(params, "pesanan_id")
 				delete(params, "id")
 			}
@@ -608,7 +793,7 @@ func stripConflictingOldIDs(aksi string, ctxParams, params map[string]interface{
 	for _, k := range []string{"pembelian_id", "kas_id", "masak_id", "matang_id", "rusak_id", "pecah_id"} {
 		if oldID, ok := getParamInt(ctxParams, k); ok && oldID > 0 {
 			if curID, ok2 := getParamInt(params, k); ok2 && curID == oldID {
-				if hasTargetChanged(aksi, ctxParams, params, "", ref) {
+				if changed {
 					delete(params, k)
 					delete(params, "id")
 				}
@@ -683,93 +868,254 @@ func itemRawName(m map[string]interface{}) string {
 	return getParamString(m, "bahan", "nama_bahan", "bahan_hasil")
 }
 
-func itemMatchesQueryName(m map[string]interface{}, query string, ref ReferenceData) bool {
+func resolveItemRef(m map[string]interface{}, ref ReferenceData) (kind string, id uint, hasID bool, rawName string) {
+	if name := getParamString(m, "barang", "nama_barang", "nama_barang_bebas", "nama"); name != "" {
+		if hit, _ := matchBarangFromRef(name, ref); hit != nil {
+			return "barang", hit.ID, true, name
+		}
+		return "barang", 0, false, name
+	}
+	if name := getParamString(m, "bahan", "nama_bahan", "bahan_hasil"); name != "" {
+		if hit, _ := matchBahanFromRef(name, ref); hit != nil {
+			return "bahan", hit.ID, true, name
+		}
+		return "bahan", 0, false, name
+	}
+	return "", 0, false, ""
+}
+
+func resolveQueryRef(kind string, query string, ref ReferenceData) (id uint, hasID bool) {
 	qNorm := NormalizeText(query)
 	if qNorm == "" {
-		return false
+		return 0, false
 	}
 	qAlt := strings.TrimSuffix(qNorm, "nya")
 
-	// Cek canonical ID match terlebih dulu
-	if mName := getParamString(m, "barang", "nama_barang", "nama_barang_bebas", "nama"); mName != "" {
-		if h1, _ := matchBarangFromRef(mName, ref); h1 != nil {
-			if h2, _ := matchBarangFromRef(query, ref); h2 != nil && h1.ID == h2.ID {
-				return true
-			}
-			if qAlt != "" && qAlt != qNorm {
-				if h2, _ := matchBarangFromRef(qAlt, ref); h2 != nil && h1.ID == h2.ID {
-					return true
-				}
+	tryBarang := func() (uint, bool) {
+		if hit, _ := matchBarangFromRef(query, ref); hit != nil {
+			return hit.ID, true
+		}
+		if qAlt != "" && qAlt != qNorm {
+			if hit, _ := matchBarangFromRef(qAlt, ref); hit != nil {
+				return hit.ID, true
 			}
 		}
+		return 0, false
 	}
-	if mName := getParamString(m, "bahan", "nama_bahan", "bahan_hasil"); mName != "" {
-		if h1, _ := matchBahanFromRef(mName, ref); h1 != nil {
-			if h2, _ := matchBahanFromRef(query, ref); h2 != nil && h1.ID == h2.ID {
-				return true
-			}
-			if qAlt != "" && qAlt != qNorm {
-				if h2, _ := matchBahanFromRef(qAlt, ref); h2 != nil && h1.ID == h2.ID {
-					return true
-				}
+	tryBahan := func() (uint, bool) {
+		if hit, _ := matchBahanFromRef(query, ref); hit != nil {
+			return hit.ID, true
+		}
+		if qAlt != "" && qAlt != qNorm {
+			if hit, _ := matchBahanFromRef(qAlt, ref); hit != nil {
+				return hit.ID, true
 			}
 		}
+		return 0, false
 	}
 
-	eNorm := NormalizeText(itemRawName(m))
+	switch kind {
+	case "barang":
+		return tryBarang()
+	case "bahan":
+		return tryBahan()
+	default:
+		if id, ok := tryBarang(); ok {
+			return id, true
+		}
+		return tryBahan()
+	}
+}
+
+// itemMatchLevel mengembalikan:
+// 2 = cocok persis (ID master sama atau nama ternormalisasi persis sama)
+// 1 = cadangan substring (HANYA jika tidak keduanya cocok ke master dengan ID berbeda)
+// 0 = tidak cocok (termasuk jika keduanya cocok ke master namun ID berbeda!)
+func itemMatchLevel(m map[string]interface{}, query string, ref ReferenceData) int {
+	qNorm := NormalizeText(query)
+	if qNorm == "" {
+		return 0
+	}
+	qAlt := strings.TrimSuffix(qNorm, "nya")
+
+	kind, eID, eHasID, eRaw := resolveItemRef(m, ref)
+	eNorm := NormalizeText(eRaw)
 	if eNorm == "" {
-		return false
+		return 0
 	}
-	if eNorm == qNorm || strings.Contains(eNorm, qNorm) || strings.Contains(qNorm, eNorm) {
-		return true
+
+	qID, qHasID := resolveQueryRef(kind, query, ref)
+	if eHasID && qHasID {
+		if eID == qID {
+			return 2
+		}
+		// Keduanya cocok ke master dan ID-nya berbeda -> item BERBEDA! Jangan lanjut ke substring!
+		return 0
 	}
-	if qAlt != "" && len(qAlt) >= 3 && (eNorm == qAlt || strings.Contains(eNorm, qAlt) || strings.Contains(qAlt, eNorm)) {
-		return true
+
+	if eNorm == qNorm || (qAlt != "" && len(qAlt) >= 2 && eNorm == qAlt) {
+		return 2
 	}
-	return false
+
+	// Cadangan substring: hanya jika nama item di daftar mengandung query (misal "roti keju" mengandung "keju")
+	if strings.Contains(eNorm, qNorm) {
+		return 1
+	}
+	if qAlt != "" && len(qAlt) >= 3 && strings.Contains(eNorm, qAlt) {
+		return 1
+	}
+	return 0
+}
+
+// findMatchingItemIndex mencari di SELURUH daftar:
+// 1) ID/nama persis sama dulu (level 2).
+// 2) Substring hanya cadangan jika level 2 nol, dan hanya jika TEPAT SATU item cocok.
+// Jika >1 item cocok, kembalikan (-1, daftar indeks ambigu) agar ditanyakan ke pengguna.
+func findMatchingItemIndex(out []interface{}, query string, ref ReferenceData) (int, []int) {
+	var exactIdxs []int
+	var subIdxs []int
+	for idx, el := range out {
+		om, ok := el.(map[string]interface{})
+		if !ok {
+			continue
+		}
+		lvl := itemMatchLevel(om, query, ref)
+		if lvl == 2 {
+			exactIdxs = append(exactIdxs, idx)
+		} else if lvl == 1 {
+			subIdxs = append(subIdxs, idx)
+		}
+	}
+	if len(exactIdxs) == 1 {
+		return exactIdxs[0], nil
+	}
+	if len(exactIdxs) > 1 {
+		return -1, exactIdxs
+	}
+	if len(subIdxs) == 1 {
+		return subIdxs[0], nil
+	}
+	if len(subIdxs) > 1 {
+		return -1, subIdxs
+	}
+	return -1, nil
+}
+
+func itemMatchesQueryName(m map[string]interface{}, query string, ref ReferenceData) bool {
+	return itemMatchLevel(m, query, ref) > 0
 }
 
 func itemsMatchInList(existingMap, incomingMap map[string]interface{}, ref ReferenceData) bool {
-	oKey := itemCanonicalKey(existingMap, ref)
-	iKey := itemCanonicalKey(incomingMap, ref)
-	if oKey != "" && iKey != "" && oKey == iKey {
-		return true
-	}
 	incName := itemRawName(incomingMap)
 	if incName == "" {
 		return false
 	}
-	return itemMatchesQueryName(existingMap, incName, ref)
+	return itemMatchLevel(existingMap, incName, ref) > 0
 }
 
-func removeItemsByNames(arr []interface{}, names []string, ref ReferenceData) []interface{} {
+func removeItemsByNamesWithResult(arr []interface{}, names []string, ref ReferenceData) ([]interface{}, string, []int) {
 	if len(arr) == 0 || len(names) == 0 {
-		return arr
+		return arr, "", nil
 	}
 	out := make([]interface{}, 0, len(arr))
 	for _, el := range arr {
-		m, ok := el.(map[string]interface{})
-		if !ok {
+		if m, ok := el.(map[string]interface{}); ok {
+			out = append(out, cloneParams(m))
+		} else {
 			out = append(out, el)
-			continue
-		}
-		shouldDrop := false
-		for _, nm := range names {
-			if itemMatchesQueryName(m, nm, ref) {
-				shouldDrop = true
-				break
-			}
-		}
-		if !shouldDrop {
-			out = append(out, m)
 		}
 	}
+	for _, nm := range names {
+		idx, amb := findMatchingItemIndex(out, nm, ref)
+		if len(amb) > 1 {
+			return arr, nm, amb
+		}
+		if idx >= 0 {
+			out = append(out[:idx], out[idx+1:]...)
+		}
+	}
+	return out, "", nil
+}
+
+func removeItemsByNames(arr []interface{}, names []string, ref ReferenceData) []interface{} {
+	out, _, _ := removeItemsByNamesWithResult(arr, names, ref)
 	return out
+}
+
+type MergeCorrectionResult struct {
+	Params         map[string]interface{}
+	Ambiguous      bool
+	AmbiguousMsg   string
+	AmbiguousBtns  []TombolPilihan
+	AmbiguousPatch map[string]interface{}
+	AmbiguousRem   bool
+	TargetKey      string
+}
+
+func buildAmbiguousItemCorrectionResult(base map[string]interface{}, targetKey string, arr []interface{}, query string, ambIdxs []int, patch map[string]interface{}, isRemove bool) MergeCorrectionResult {
+	btns := make([]TombolPilihan, 0, len(ambIdxs))
+	var names []string
+	for _, idx := range ambIdxs {
+		if idx >= 0 && idx < len(arr) {
+			if om, ok := arr[idx].(map[string]interface{}); ok {
+				nm := itemRawName(om)
+				if nm == "" {
+					nm = fmt.Sprintf("Item #%d", idx+1)
+				}
+				names = append(names, nm)
+				btns = append(btns, TombolPilihan{
+					Label: nm,
+					Nilai: fmt.Sprintf("koreksi_item:%d", idx),
+				})
+			}
+		}
+	}
+	verb := "diubah"
+	if isRemove {
+		verb = "dihapus"
+	}
+	msg := fmt.Sprintf("Ada beberapa item yang cocok dengan '%s' pada daftar (%s). Maksudnya item yang mana yang ingin %s?", query, strings.Join(names, ", "), verb)
+	return MergeCorrectionResult{
+		Params:         cloneParams(base),
+		Ambiguous:      true,
+		AmbiguousMsg:   msg,
+		AmbiguousBtns:  btns,
+		AmbiguousPatch: cloneParams(patch),
+		AmbiguousRem:   isRemove,
+		TargetKey:      targetKey,
+	}
 }
 
 // MergeCorrectionParamsWithText menggabungkan koreksi (termasuk hapus item & koreksi target tegas) ke parameter konteks aktif.
 func MergeCorrectionParamsWithText(aksi string, base, incoming map[string]interface{}, userText string, ref ReferenceData, explicitTargetCorr bool) map[string]interface{} {
+	res := MergeCorrectionWithResult(aksi, nil, base, incoming, userText, ref, explicitTargetCorr)
+	return res.Params
+}
+
+func MergeCorrectionWithResult(aksi string, activeDraft *DraftPayload, base, incoming map[string]interface{}, userText string, ref ReferenceData, explicitTargetCorr bool) MergeCorrectionResult {
 	merged := cloneParams(base)
+
+	// Perbaikan 3: jika draf sedang menunggu pilihan item ambigu pada index spesifik (ChoiceKey + ChoiceIndex)
+	if activeDraft != nil && (activeDraft.ChoiceKey == "items" || activeDraft.ChoiceKey == "hasil") && activeDraft.ChoiceField != "" {
+		if arr, ok := merged[activeDraft.ChoiceKey].([]interface{}); ok && activeDraft.ChoiceIndex >= 0 && activeDraft.ChoiceIndex < len(arr) {
+			chosen := getParamString(incoming, activeDraft.ChoiceField, "barang", "nama_barang", "bahan", "nama_bahan", "bahan_hasil")
+			if chosen == "" {
+				if incArr, ok2 := incoming[activeDraft.ChoiceKey].([]interface{}); ok2 && len(incArr) == 1 {
+					if m, ok3 := incArr[0].(map[string]interface{}); ok3 {
+						chosen = itemRawName(m)
+					}
+				}
+			}
+			if chosen != "" {
+				if itemMap, ok2 := arr[activeDraft.ChoiceIndex].(map[string]interface{}); ok2 {
+					itemMap[activeDraft.ChoiceField] = chosen
+					arr[activeDraft.ChoiceIndex] = itemMap
+					merged[activeDraft.ChoiceKey] = arr
+					return MergeCorrectionResult{Params: merged}
+				}
+			}
+		}
+	}
 
 	// Aturan B2: koreksi target tegas pada aksi ubah/batal/hapus wajib mencari ulang ID target!
 	if explicitTargetCorr && isModifyOrDeleteAction(aksi) {
@@ -785,14 +1131,14 @@ func MergeCorrectionParamsWithText(aksi string, base, incoming map[string]interf
 		}
 	}
 
-	var extraRemovals []string
+	var explicitRemovals []string
 	if rawRem, ok := incoming["hapus_items"].([]interface{}); ok {
 		for _, el := range rawRem {
 			if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
-				extraRemovals = append(extraRemovals, s)
+				explicitRemovals = append(explicitRemovals, s)
 			} else if m, ok := el.(map[string]interface{}); ok {
 				if nm := itemRawName(m); nm != "" {
-					extraRemovals = append(extraRemovals, nm)
+					explicitRemovals = append(explicitRemovals, nm)
 				}
 			}
 		}
@@ -800,11 +1146,12 @@ func MergeCorrectionParamsWithText(aksi string, base, incoming map[string]interf
 	if rawRem, ok := incoming["remove_items"].([]interface{}); ok {
 		for _, el := range rawRem {
 			if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
-				extraRemovals = append(extraRemovals, s)
+				explicitRemovals = append(explicitRemovals, s)
 			}
 		}
 	}
-	extraRemovals = append(extraRemovals, extractRemovedItemNames(userText)...)
+
+	hadExplicitRemoval := len(explicitRemovals) > 0
 
 	for k, v := range incoming {
 		if k == "hapus_items" || k == "remove_items" {
@@ -834,31 +1181,63 @@ func MergeCorrectionParamsWithText(aksi string, base, incoming map[string]interf
 				continue
 			}
 			if len(baseArr) == 0 {
-				// Filter out any removal-only items on empty base
 				cleaned := make([]interface{}, 0, len(incArr))
 				for _, el := range incArr {
-					if m, ok := el.(map[string]interface{}); ok && !isItemRemovalRequest(aksi, m) {
-						cleaned = append(cleaned, cloneParams(m))
+					if m, ok := el.(map[string]interface{}); ok {
+						if isItemRemovalRequest(aksi, m) {
+							hadExplicitRemoval = true
+						} else {
+							cleaned = append(cleaned, cloneParams(m))
+						}
 					}
 				}
 				merged[targetKey] = cleaned
 				continue
 			}
-			merged[targetKey] = mergeItemSlices(aksi, baseArr, incArr, ref)
+			newSlice, didRem, ambQuery, ambIdxs, ambPatch, ambRem := mergeItemSlicesWithResult(aksi, baseArr, incArr, ref)
+			if len(ambIdxs) > 1 {
+				return buildAmbiguousItemCorrectionResult(base, targetKey, baseArr, ambQuery, ambIdxs, ambPatch, ambRem)
+			}
+			if didRem {
+				hadExplicitRemoval = true
+			}
+			merged[targetKey] = newSlice
 			continue
 		}
 		merged[k] = v
 	}
 
-	if len(extraRemovals) > 0 {
+	// Terapkan hapus_items / remove_items eksplisit dari Gemini
+	if len(explicitRemovals) > 0 {
 		for _, key := range []string{"items", "details", "hasil"} {
 			if arr, ok := merged[key].([]interface{}); ok && len(arr) > 0 {
-				merged[key] = removeItemsByNames(arr, extraRemovals, ref)
+				newArr, ambQ, ambIdxs := removeItemsByNamesWithResult(arr, explicitRemovals, ref)
+				if len(ambIdxs) > 1 {
+					return buildAmbiguousItemCorrectionResult(base, key, arr, ambQ, ambIdxs, nil, true)
+				}
+				merged[key] = newArr
 			}
 		}
 	}
 
-	return merged
+	// Cadangan dari frasa teks ("keju tidak jadi"): HANYA jika Gemini belum mengirim hapus:true / hapus_items
+	// sehingga 1 permintaan hapus tidak pernah menghapus 2 item berbeda!
+	if !hadExplicitRemoval {
+		textRemovals := extractRemovedItemNames(userText)
+		if len(textRemovals) > 0 {
+			for _, key := range []string{"items", "details", "hasil"} {
+				if arr, ok := merged[key].([]interface{}); ok && len(arr) > 0 {
+					newArr, ambQ, ambIdxs := removeItemsByNamesWithResult(arr, textRemovals, ref)
+					if len(ambIdxs) > 1 {
+						return buildAmbiguousItemCorrectionResult(base, key, arr, ambQ, ambIdxs, nil, true)
+					}
+					merged[key] = newArr
+				}
+			}
+		}
+	}
+
+	return MergeCorrectionResult{Params: merged}
 }
 
 func itemCanonicalKey(m map[string]interface{}, ref ReferenceData) string {
@@ -878,7 +1257,12 @@ func itemCanonicalKey(m map[string]interface{}, ref ReferenceData) string {
 }
 
 func mergeItemSlices(aksi string, baseArr, incArr []interface{}, ref ReferenceData) []interface{} {
-	out := make([]interface{}, 0, len(baseArr)+len(incArr))
+	out, _, _, _, _, _ := mergeItemSlicesWithResult(aksi, baseArr, incArr, ref)
+	return out
+}
+
+func mergeItemSlicesWithResult(aksi string, baseArr, incArr []interface{}, ref ReferenceData) (out []interface{}, hadRemoval bool, ambQuery string, ambIdxs []int, ambPatch map[string]interface{}, ambRem bool) {
+	out = make([]interface{}, 0, len(baseArr)+len(incArr))
 	for _, bEl := range baseArr {
 		if bm, ok := bEl.(map[string]interface{}); ok {
 			out = append(out, cloneParams(bm))
@@ -891,17 +1275,14 @@ func mergeItemSlices(aksi string, baseArr, incArr []interface{}, ref ReferenceDa
 			continue
 		}
 		removing := isItemRemovalRequest(aksi, im)
+		if removing {
+			hadRemoval = true
+		}
 
-		matchedIdx := -1
-		for idx, oEl := range out {
-			om, ok := oEl.(map[string]interface{})
-			if !ok {
-				continue
-			}
-			if itemsMatchInList(om, im, ref) {
-				matchedIdx = idx
-				break
-			}
+		queryName := itemRawName(im)
+		matchedIdx, amb := findMatchingItemIndex(out, queryName, ref)
+		if len(amb) > 1 {
+			return baseArr, hadRemoval, queryName, amb, im, removing
 		}
 
 		if removing {
@@ -921,7 +1302,7 @@ func mergeItemSlices(aksi string, baseArr, incArr []interface{}, ref ReferenceDa
 					continue
 				}
 				// Jangan timpa nama barang/bahan yang sudah lengkap dengan alias pendek (misal "Roti Keju" jangan ditimpa "keju")
-				if fk == "barang" || fk == "nama_barang" || fk == "bahan" || fk == "nama_bahan" {
+				if fk == "barang" || fk == "nama_barang" || fk == "bahan" || fk == "nama_bahan" || fk == "bahan_hasil" {
 					if oldS, ok1 := existing[fk].(string); ok1 && oldS != "" {
 						if newS, ok2 := fv.(string); ok2 && strings.Contains(NormalizeText(oldS), NormalizeText(newS)) && len(NormalizeText(oldS)) > len(NormalizeText(newS)) {
 							continue
@@ -935,7 +1316,7 @@ func mergeItemSlices(aksi string, baseArr, incArr []interface{}, ref ReferenceDa
 			out = append(out, cloneParams(im))
 		}
 	}
-	return out
+	return out, hadRemoval, "", nil, nil, false
 }
 
 var dateRegex = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2})\b`)
@@ -988,6 +1369,42 @@ func TryQuickMergeDraft(draft *DraftPayload, text string, ref ReferenceData) (ma
 	}
 
 	merged := cloneParams(draft.Params)
+
+	// Perbaikan 3: Pilihan item koreksi ambigu (misal "keju 10 saja" saat ada 2 barang keju): "koreksi_item:<idx>"
+	if strings.HasPrefix(t, "koreksi_item:") {
+		idxStr := strings.TrimSpace(strings.TrimPrefix(t, "koreksi_item:"))
+		if idx, err := strconv.Atoi(idxStr); err == nil && idx >= 0 {
+			key := draft.ChoiceField
+			if key == "" {
+				key = "items"
+			}
+			if arr, ok := merged[key].([]interface{}); ok && idx < len(arr) {
+				if draft.PendingItemRemove {
+					arr = append(arr[:idx], arr[idx+1:]...)
+					merged[key] = arr
+					return merged, true
+				}
+				if existing, ok2 := arr[idx].(map[string]interface{}); ok2 {
+					for fk, fv := range draft.PendingItemPatch {
+						if fv == nil || fk == "hapus" || fk == "batal" || fk == "remove" || fk == "delete" {
+							continue
+						}
+						if s, okS := fv.(string); okS && strings.TrimSpace(s) == "" {
+							continue
+						}
+						if fk == "barang" || fk == "nama_barang" || fk == "bahan" || fk == "nama_bahan" || fk == "bahan_hasil" {
+							continue
+						}
+						existing[fk] = fv
+					}
+					arr[idx] = existing
+					merged[key] = arr
+					return merged, true
+				}
+			}
+		}
+		return nil, false
+	}
 
 	// Perbaikan #4: Pilihan item ambigu pada index spesifik: "pilih_item:<idx>:<entity_id>"
 	if strings.HasPrefix(t, "pilih_item:") {
@@ -1205,9 +1622,161 @@ func TryQuickMergeDraft(draft *DraftPayload, text string, ref ReferenceData) (ma
 	}
 
 	if !matched {
+		// Perbaikan 3: menjawab pilihan ambigu lewat ketikan/suara (cocokkan terhadap ChoiceOptions draf)
+		if matchedNilai, okChoice := matchDraftChoiceByText(draft, t, ref); okChoice {
+			return TryQuickMergeDraft(draft, matchedNilai, ref)
+		}
 		return nil, false
 	}
 	return MergeDraftParams(merged, out), true
+}
+
+func isEntityChoiceNilai(nilai string) bool {
+	prefixes := []string{
+		"toko_id:", "barang_id:", "bahan_id:", "bahan_asal_id:", "resep_id:",
+		"pilih_item:", "koreksi_item:", "harga_item:",
+		"toko:", "barang:", "bahan:",
+		"nota_id:", "pesanan_id:", "pembelian_id:", "kas_id:",
+		"masak_id:", "matang_id:", "rusak_id:", "pecah_id:",
+	}
+	for _, p := range prefixes {
+		if strings.HasPrefix(nilai, p) {
+			return true
+		}
+	}
+	return false
+}
+
+var choiceReplyPrefixRegex = regexp.MustCompile(`(?i)^(?:yang|pilih|toko|barang|bahan|resep|nota|pesanan|maksudnya|maksud\s+saya|nomor|no\.?)\s+`)
+
+// matchDraftChoiceByText mencocokkan jawaban ketikan/suara pengguna dengan salah satu pilihan ambigu yang sedang ditunggu draf.
+func matchDraftChoiceByText(draft *DraftPayload, text string, ref ReferenceData) (string, bool) {
+	if draft == nil || len(draft.ChoiceOptions) == 0 {
+		return "", false
+	}
+	if looksLikeNewCompleteCommand(text) {
+		return "", false
+	}
+	raw := strings.TrimSpace(text)
+	if raw == "" {
+		return "", false
+	}
+
+	var opts []TombolPilihan
+	for _, o := range draft.ChoiceOptions {
+		if isEntityChoiceNilai(o.Nilai) {
+			opts = append(opts, o)
+		}
+	}
+	if len(opts) == 0 {
+		return "", false
+	}
+
+	// Cek ordinal: "1", "2", "pertama", "kedua", "nomor 1", "yang pertama"
+	lRaw := strings.ToLower(raw)
+	switch lRaw {
+	case "1", "pertama", "yang pertama", "nomor 1", "no 1", "pilihan 1":
+		if len(opts) >= 1 {
+			return opts[0].Nilai, true
+		}
+	case "2", "kedua", "yang kedua", "nomor 2", "no 2", "pilihan 2":
+		if len(opts) >= 2 {
+			return opts[1].Nilai, true
+		}
+	case "3", "ketiga", "yang ketiga", "nomor 3", "no 3", "pilihan 3":
+		if len(opts) >= 3 {
+			return opts[2].Nilai, true
+		}
+	}
+
+	cleaned := strings.TrimSpace(choiceReplyPrefixRegex.ReplaceAllString(raw, ""))
+	cleaned = strings.TrimSpace(choiceReplyPrefixRegex.ReplaceAllString(cleaned, ""))
+	qNorm := NormalizeText(raw)
+	cNorm := NormalizeText(cleaned)
+	if qNorm == "" && cNorm == "" {
+		return "", false
+	}
+
+	// Pass 1: cocok persis terhadap label penuh, bagian sebelum tanda "(", atau nomor nota / #ID di label
+	var exactHits []TombolPilihan
+	for _, o := range opts {
+		lNorm := NormalizeText(o.Label)
+		head := o.Label
+		if idx := strings.Index(head, "("); idx > 0 {
+			head = strings.TrimSpace(head[:idx])
+		}
+		headNorm := NormalizeText(head)
+
+		matchedExact := lNorm == qNorm || (cNorm != "" && lNorm == cNorm) ||
+			(headNorm != "" && (headNorm == qNorm || (cNorm != "" && headNorm == cNorm)))
+
+		// Cek kesamaan nomor nota/kode langsung (misal "NT/20260430/1-0004" atau "#10")
+		if !matchedExact {
+			firstTok := strings.Fields(o.Label)
+			if len(firstTok) > 0 {
+				ft := strings.ToLower(strings.TrimSpace(firstTok[0]))
+				if ft == strings.ToLower(raw) || (cleaned != "" && ft == strings.ToLower(cleaned)) ||
+					(strings.HasPrefix(ft, "#") && strings.TrimPrefix(ft, "#") == strings.TrimPrefix(strings.ToLower(cleaned), "#")) {
+					matchedExact = true
+				}
+			}
+		}
+
+		// Cek kecocokan master ID untuk toko_id / barang_id / bahan_id / resep_id / pilih_item
+		if !matchedExact && strings.HasPrefix(o.Nilai, "toko_id:") {
+			if id, err := strconv.Atoi(strings.TrimPrefix(o.Nilai, "toko_id:")); err == nil {
+				if hit, _ := matchTokoFromRef(cleaned, ref); hit != nil && int(hit.ID) == id {
+					matchedExact = true
+				}
+			}
+		} else if !matchedExact && strings.HasPrefix(o.Nilai, "barang_id:") {
+			if id, err := strconv.Atoi(strings.TrimPrefix(o.Nilai, "barang_id:")); err == nil {
+				if hit, _ := matchBarangFromRef(cleaned, ref); hit != nil && int(hit.ID) == id {
+					matchedExact = true
+				}
+			}
+		} else if !matchedExact && (strings.HasPrefix(o.Nilai, "bahan_id:") || strings.HasPrefix(o.Nilai, "bahan_asal_id:")) {
+			idStr := strings.TrimPrefix(strings.TrimPrefix(o.Nilai, "bahan_asal_id:"), "bahan_id:")
+			if id, err := strconv.Atoi(idStr); err == nil {
+				if hit, _ := matchBahanFromRef(cleaned, ref); hit != nil && int(hit.ID) == id {
+					matchedExact = true
+				}
+			}
+		} else if !matchedExact && strings.HasPrefix(o.Nilai, "resep_id:") {
+			if id, err := strconv.Atoi(strings.TrimPrefix(o.Nilai, "resep_id:")); err == nil {
+				if hit, _ := matchResepFromRef(cleaned, ref); hit != nil && int(hit.ID) == id {
+					matchedExact = true
+				}
+			}
+		}
+
+		if matchedExact {
+			exactHits = append(exactHits, o)
+		}
+	}
+	if len(exactHits) == 1 {
+		return exactHits[0].Nilai, true
+	}
+
+	// Pass 2: cadangan substring unik (hanya jika TEPAT SATU pilihan mengandung teks jawaban)
+	qSub := cNorm
+	if qSub == "" {
+		qSub = qNorm
+	}
+	if len(qSub) >= 3 {
+		var subHits []TombolPilihan
+		for _, o := range opts {
+			lNorm := NormalizeText(o.Label)
+			if strings.Contains(lNorm, qSub) {
+				subHits = append(subHits, o)
+			}
+		}
+		if len(subHits) == 1 {
+			return subHits[0].Nilai, true
+		}
+	}
+
+	return "", false
 }
 
 // HandleKonfirmasi memproses tombol Simpan atau Batal untuk asisten_pending berstatus pratinjau.
