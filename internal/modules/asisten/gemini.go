@@ -44,10 +44,12 @@ func NewGeminiClient(apiKey, model string) *GeminiClient {
 }
 
 type GeminiIntentResult struct {
-	Aksi       string                 `json:"aksi"`
-	Params     map[string]interface{} `json:"params"`
-	Pertanyaan string                 `json:"pertanyaan"`
-	Transkrip  string                 `json:"transkrip,omitempty"`
+	Aksi          string                 `json:"aksi"`
+	Params        map[string]interface{} `json:"params"`
+	Pertanyaan    string                 `json:"pertanyaan"`
+	Transkrip     string                 `json:"transkrip,omitempty"`
+	Lanjutan      bool                   `json:"lanjutan,omitempty"`
+	KoreksiTarget bool                   `json:"koreksi_target,omitempty"`
 }
 
 type geminiRequest struct {

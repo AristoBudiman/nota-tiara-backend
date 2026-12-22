@@ -281,12 +281,20 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	}
 
 	if aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
-		params := intent.Params
+		params := cloneParams(intent.Params)
+		var ctxParams map[string]interface{}
 		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
-			params = MergeCorrectionParams(activeDraft.Params, intent.Params, ref)
+			ctxParams = activeDraft.Params
 		} else if activePreview != nil && activePreview.Aksi == aksiDef.Nama && activePreview.OriginalParams != nil {
-			// Perbaikan #3: koreksi atas pratinjau aktif ("keju 10 saja") memperbarui pratinjau itu
-			params = MergeCorrectionParams(activePreview.OriginalParams, intent.Params, ref)
+			ctxParams = activePreview.OriginalParams
+		}
+		if ctxParams != nil {
+			if shouldMerge, explicitTargetCorr := ShouldMergeWithContext(aksiDef.Nama, ctxParams, params, intent, trimmed, ref); shouldMerge {
+				params = MergeCorrectionParamsWithText(aksiDef.Nama, ctxParams, params, trimmed, ref, explicitTargetCorr)
+			} else {
+				// Permintaan baru: jangan bawa ID target lama jika Gemini tidak sengaja menyalinnya dari konteks lama
+				stripConflictingOldIDs(aksiDef.Nama, ctxParams, params, ref)
+			}
 		}
 		return executeWritePrepare(ctx, uc, aksiDef, params, ref, logInput, intent.Transkrip)
 	}

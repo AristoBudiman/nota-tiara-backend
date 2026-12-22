@@ -65,20 +65,37 @@ func fetchPesananByIDInternal(ctx context.Context, uc UserContext, id uint) (*pe
 }
 
 func resolvePesananTarget(ctx context.Context, uc UserContext, params map[string]interface{}) (*pesananFullAPI, *WritePrepareResult) {
-	if id, ok := getParamInt(params, "pesanan_id", "id"); ok && id > 0 {
-		po, err := fetchPesananByIDInternal(ctx, uc, uint(id))
-		if err != nil {
-			return nil, &WritePrepareResult{Rejected: true, Message: "Pesanan tidak ditemukan: " + err.Error()}
-		}
-		return po, nil
-	}
 	noNota := getParamString(params, "no_nota")
 	pemesan := strings.ToLower(getParamString(params, "nama_pemesan", "pemesan"))
+	searchParams := cloneParams(params)
+
+	if id, ok := getParamInt(params, "pesanan_id", "id"); ok && id > 0 {
+		po, err := fetchPesananByIDInternal(ctx, uc, uint(id))
+		if err == nil {
+			conflict := false
+			if noNota != "" && !strings.EqualFold(strings.TrimSpace(po.NoNota), strings.TrimSpace(noNota)) {
+				conflict = true
+			}
+			if !conflict && pemesan != "" && !strings.Contains(strings.ToLower(po.NamaPemesan), pemesan) && !strings.Contains(pemesan, strings.ToLower(po.NamaPemesan)) {
+				conflict = true
+			}
+			if !conflict {
+				return po, nil
+			}
+			delete(searchParams, "pesanan_id")
+			delete(searchParams, "id")
+		} else if noNota == "" && pemesan == "" {
+			return nil, &WritePrepareResult{Rejected: true, Message: "Pesanan tidak ditemukan: " + err.Error()}
+		} else {
+			delete(searchParams, "pesanan_id")
+			delete(searchParams, "id")
+		}
+	}
 	if noNota == "" && pemesan == "" {
 		return nil, &WritePrepareResult{
 			NeedsInput:    true,
 			Message:       "Nota pesanan mana yang dimaksud? Sebutkan nomor nota PO atau nama pemesannya.",
-			DraftParams:   params,
+			DraftParams:   searchParams,
 			MissingFields: []string{"pesanan_id"},
 		}
 	}
@@ -121,7 +138,7 @@ func resolvePesananTarget(ctx context.Context, uc UserContext, params map[string
 			NeedsInput:    true,
 			Message:       "Ditemukan beberapa pesanan yang cocok. Pilih salah satu:",
 			Tombol:        btns,
-			DraftParams:   params,
+			DraftParams:   searchParams,
 			MissingFields: []string{"pesanan_id"},
 		}
 	}
@@ -483,8 +500,14 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 	}
 
 	msg := fmt.Sprintf("Pratinjau Ubah Nota Pesanan %s:\n%s\n\nSilakan klik Simpan atau Batal.", po.NoNota, strings.Join(changes, "\n"))
+	normPOEdit := MergeDraftParams(params, map[string]interface{}{
+		"pesanan_id":   po.ID,
+		"no_nota":      po.NoNota,
+		"nama_pemesan": po.NamaPemesan,
+	})
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normPOEdit,
 		Method:      http.MethodPost,
 		Path:        fmt.Sprintf("/api/pesanan/%d", po.ID),
 		PayloadBody: payload,
@@ -492,7 +515,7 @@ func prepareUbahPesanan(ctx context.Context, uc UserContext, params map[string]i
 		PreviewText: msg,
 		Meta: map[string]interface{}{
 			"pesanan_id":      po.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"pesanan_id": po.ID}),
+			"original_params": normPOEdit,
 		},
 	}
 }
@@ -508,8 +531,14 @@ func prepareBatalPulihkanPesanan(ctx context.Context, uc UserContext, params map
 	}
 	msg := fmt.Sprintf("Pratinjau %s Pesanan %s:\n• Pemesan: %s\n• Total: %s\n• Status: %s → %s\n\nSilakan klik Simpan atau Batal.",
 		verb, po.NoNota, po.NamaPemesan, FormatRupiah(po.TotalBayar), po.Status, targetStatus)
+	normPOAct := MergeDraftParams(params, map[string]interface{}{
+		"pesanan_id":   po.ID,
+		"no_nota":      po.NoNota,
+		"nama_pemesan": po.NamaPemesan,
+	})
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normPOAct,
 		Method:      http.MethodPut,
 		Path:        fmt.Sprintf("/api/pesanan/%d%s", po.ID, suffix),
 		PayloadBody: nil,
@@ -517,7 +546,7 @@ func prepareBatalPulihkanPesanan(ctx context.Context, uc UserContext, params map
 		PreviewText: msg,
 		Meta: map[string]interface{}{
 			"pesanan_id":      po.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"pesanan_id": po.ID}),
+			"original_params": normPOAct,
 		},
 	}
 }

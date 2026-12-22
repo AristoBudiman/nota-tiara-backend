@@ -53,23 +53,52 @@ func fetchNotaByIDInternal(ctx context.Context, uc UserContext, id uint) (*notaF
 }
 
 func resolveNotaTarget(ctx context.Context, uc UserContext, params map[string]interface{}, ref ReferenceData) (*notaFullAPI, *WritePrepareResult) {
-	if id, ok := getParamInt(params, "nota_id", "id"); ok && id > 0 {
-		n, err := fetchNotaByIDInternal(ctx, uc, uint(id))
-		if err != nil {
-			return nil, &WritePrepareResult{Rejected: true, Message: "Nota tidak ditemukan: " + err.Error()}
-		}
-		return n, nil
-	}
-
 	noNota := getParamString(params, "no_nota")
 	tokoQ := getParamString(params, "toko", "nama_toko")
 	tglQ := getParamString(params, "tanggal", "tanggal_kirim")
+
+	searchParams := cloneParams(params)
+
+	if id, ok := getParamInt(params, "nota_id", "id"); ok && id > 0 {
+		n, err := fetchNotaByIDInternal(ctx, uc, uint(id))
+		if err == nil {
+			// Aturan B4: nota_id tidak boleh mengalahkan toko/nomor nota/tanggal yang baru disebut. Kalau bertentangan, cari ulang!
+			conflict := false
+			if noNota != "" && !strings.EqualFold(strings.TrimSpace(n.NoNota), strings.TrimSpace(noNota)) {
+				conflict = true
+			}
+			if !conflict && tokoQ != "" {
+				hitToko, _ := matchTokoFromRef(tokoQ, ref)
+				if hitToko != nil {
+					if hitToko.ID != n.TokoID {
+						conflict = true
+					}
+				} else if NormalizeText(tokoQ) != NormalizeText(n.NamaTokoSnapshot) &&
+					!strings.Contains(NormalizeText(n.NamaTokoSnapshot), NormalizeText(tokoQ)) {
+					conflict = true
+				}
+			}
+			if !conflict && tglQ != "" && IsValidDateYYYYMMDD(tglQ) && !strings.HasPrefix(n.TanggalKirim, tglQ) {
+				conflict = true
+			}
+			if !conflict {
+				return n, nil
+			}
+			delete(searchParams, "nota_id")
+			delete(searchParams, "id")
+		} else if noNota == "" && tokoQ == "" {
+			return nil, &WritePrepareResult{Rejected: true, Message: "Nota tidak ditemukan: " + err.Error()}
+		} else {
+			delete(searchParams, "nota_id")
+			delete(searchParams, "id")
+		}
+	}
 
 	if noNota == "" && tokoQ == "" {
 		return nil, &WritePrepareResult{
 			NeedsInput:    true,
 			Message:       "Nota mana yang dimaksud? Sebutkan nomor nota atau nama toko beserta tanggalnya.",
-			DraftParams:   params,
+			DraftParams:   searchParams,
 			MissingFields: []string{"nota"},
 		}
 	}
@@ -87,7 +116,7 @@ func resolveNotaTarget(ctx context.Context, uc UserContext, params map[string]in
 					NeedsInput:    true,
 					Message:       fmt.Sprintf("Ada beberapa toko mirip '%s'. Pilih toko yang dimaksud:", tokoQ),
 					Tombol:        btns,
-					DraftParams:   params,
+					DraftParams:   searchParams,
 					MissingFields: []string{"toko"},
 				}
 			}
@@ -138,7 +167,7 @@ func resolveNotaTarget(ctx context.Context, uc UserContext, params map[string]in
 			NeedsInput:    true,
 			Message:       fmt.Sprintf("Ditemukan %d nota untuk %s. Pilih nota yang dimaksud:", len(candidates), matchedToko.NamaToko),
 			Tombol:        btns,
-			DraftParams:   params,
+			DraftParams:   searchParams,
 			MissingFields: []string{"nota_id"},
 		}
 	}
@@ -468,7 +497,7 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 		return WritePrepareResult{
 			NeedsInput:    true,
 			Message:       fmt.Sprintf("Perubahan apa yang ingin dilakukan pada nota %s (%s)? (misal: ubah retur/qty barang, tandai lunas, ubah diskon/voucher, atau ubah status).", nota.NoNota, nota.NamaTokoSnapshot),
-			DraftParams:   MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID}),
+			DraftParams:   MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID, "no_nota": nota.NoNota, "toko": nota.NamaTokoSnapshot}),
 			MissingFields: []string{"perubahan"},
 		}
 	}
@@ -516,7 +545,11 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 		}
 		normEditItems = append(normEditItems, m)
 	}
-	normEditParams := MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID})
+	normEditParams := MergeDraftParams(params, map[string]interface{}{
+		"nota_id": nota.ID,
+		"no_nota": nota.NoNota,
+		"toko":    nota.NamaTokoSnapshot,
+	})
 	if len(normEditItems) > 0 {
 		normEditParams["items"] = normEditItems
 	}
@@ -773,8 +806,14 @@ func prepareBatalNota(ctx context.Context, uc UserContext, params map[string]int
 	}
 	pb.WriteString("\n\nSilakan klik Simpan untuk membatalkan nota atau Batal.")
 
+	normBatalParams := MergeDraftParams(params, map[string]interface{}{
+		"nota_id": nota.ID,
+		"no_nota": nota.NoNota,
+		"toko":    nota.NamaTokoSnapshot,
+	})
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normBatalParams,
 		Method:      http.MethodPut,
 		Path:        fmt.Sprintf("/api/notas/%d/batal", nota.ID),
 		PayloadBody: nil,
@@ -782,7 +821,7 @@ func prepareBatalNota(ctx context.Context, uc UserContext, params map[string]int
 		PreviewText: pb.String(),
 		Meta: map[string]interface{}{
 			"nota_id":         nota.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID}),
+			"original_params": normBatalParams,
 		},
 	}
 }
@@ -805,8 +844,14 @@ func preparePulihkanNota(ctx context.Context, uc UserContext, params map[string]
 	msg := fmt.Sprintf("Pratinjau Pulihkan Nota %s:\n• Toko: %s\n• Tanggal: %s\n• Total Bayar: %s\n• Status: %s → KIRIM\n• Dampak Kas: %s\n\nSilakan klik Simpan untuk memulihkan nota atau Batal.",
 		nota.NoNota, nota.NamaTokoSnapshot, FormatTanggalIndo(nota.TanggalKirim), FormatRupiah(nota.TotalBayar), nota.Status, dampakKas)
 
+	normPulihParams := MergeDraftParams(params, map[string]interface{}{
+		"nota_id": nota.ID,
+		"no_nota": nota.NoNota,
+		"toko":    nota.NamaTokoSnapshot,
+	})
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normPulihParams,
 		Method:      http.MethodPut,
 		Path:        fmt.Sprintf("/api/notas/%d/pulihkan", nota.ID),
 		PayloadBody: nil,
@@ -814,7 +859,7 @@ func preparePulihkanNota(ctx context.Context, uc UserContext, params map[string]
 		PreviewText: msg,
 		Meta: map[string]interface{}{
 			"nota_id":         nota.ID,
-			"original_params": MergeDraftParams(params, map[string]interface{}{"nota_id": nota.ID}),
+			"original_params": normPulihParams,
 		},
 	}
 }
@@ -977,8 +1022,19 @@ func prepareCatatKas(ctx context.Context, uc UserContext, params map[string]inte
 	}
 	pb.WriteString("\n\nSilakan klik Simpan untuk mencatat kas atau Batal.")
 
+	normKasParams := map[string]interface{}{
+		"jenis":      jenisRaw,
+		"kategori":   kategori,
+		"nominal":    nominal,
+		"tanggal":    tgl,
+		"keterangan": keterangan,
+	}
+	if noNotaRef != "" {
+		normKasParams["no_nota_ref"] = noNotaRef
+	}
 	return WritePrepareResult{
 		Ready:       true,
+		DraftParams: normKasParams,
 		Method:      http.MethodPost,
 		Path:        "/api/kas",
 		PayloadBody: payload,

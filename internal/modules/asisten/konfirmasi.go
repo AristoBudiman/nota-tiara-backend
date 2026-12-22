@@ -218,6 +218,7 @@ func SaveDraft(db *gorm.DB, uc UserContext, aksi string, prep WritePrepareResult
 		db = database.DB
 	}
 	CancelActiveDrafts(db, uc.AdminID, uc.Kanal)
+	CancelActivePreviews(db, uc.AdminID, uc.Kanal)
 
 	params := prep.DraftParams
 	if params == nil {
@@ -332,8 +333,483 @@ func MergeDraftParams(base, incoming map[string]interface{}) map[string]interfac
 
 // MergeCorrectionParams menggabungkan koreksi setelah pratinjau (misal "keju 10 saja") ke parameter pratinjau aktif.
 func MergeCorrectionParams(base, incoming map[string]interface{}, ref ReferenceData) map[string]interface{} {
+	return MergeCorrectionParamsWithText("", base, incoming, "", ref, false)
+}
+
+func isModifyOrDeleteAction(aksi string) bool {
+	return strings.HasPrefix(aksi, "tulis_ubah_") ||
+		strings.HasPrefix(aksi, "tulis_batal_") ||
+		strings.HasPrefix(aksi, "tulis_hapus_") ||
+		strings.HasPrefix(aksi, "tulis_pulihkan_")
+}
+
+func isCreateItemAction(aksi string) bool {
+	switch aksi {
+	case "", "tulis_buat_nota", "tulis_buat_pesanan", "tulis_catat_pembelian", "tulis_pecah_barang":
+		return true
+	}
+	return false
+}
+
+func isExplicitTargetCorrectionPhrase(text string) bool {
+	l := strings.ToLower(strings.TrimSpace(text))
+	if l == "" {
+		return false
+	}
+	markers := []string{
+		"tokonya salah", "toko salah", "salah toko", "harusnya", "seharusnya",
+		"bukan toko", "bukan nota", "bukan yang itu", "ganti toko", "ubah toko",
+		"ganti pemesan", "ubah pemesan", "ganti bahan", "ubah bahan",
+		"ganti nota", "ubah nota", "maksudnya", "maksud saya", "keliru", "ralat",
+	}
+	for _, m := range markers {
+		if strings.Contains(l, m) {
+			return true
+		}
+	}
+	return false
+}
+
+func normalizeTokoIdentity(name string, ref ReferenceData) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+	if hit, _ := matchTokoFromRef(n, ref); hit != nil {
+		return "id:" + strconv.Itoa(int(hit.ID))
+	}
+	return "txt:" + NormalizeText(n)
+}
+
+func normalizeBahanIdentity(name string, ref ReferenceData) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+	if hit, _ := matchBahanFromRef(n, ref); hit != nil {
+		return "id:" + strconv.Itoa(int(hit.ID))
+	}
+	return "txt:" + NormalizeText(n)
+}
+
+func normalizeBarangIdentity(name string, ref ReferenceData) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+	if hit, _ := matchBarangFromRef(n, ref); hit != nil {
+		return "id:" + strconv.Itoa(int(hit.ID))
+	}
+	return "txt:" + NormalizeText(n)
+}
+
+func normalizeResepIdentity(name string, ref ReferenceData) string {
+	n := strings.TrimSpace(name)
+	if n == "" {
+		return ""
+	}
+	if hit, _ := matchResepFromRef(n, ref); hit != nil {
+		return "id:" + strconv.Itoa(int(hit.ID))
+	}
+	return "txt:" + NormalizeText(n)
+}
+
+func extractBahanSetFromParams(params map[string]interface{}, ref ReferenceData) map[string]bool {
+	out := map[string]bool{}
+	if b := getParamString(params, "bahan", "nama_bahan", "bahan_asal"); b != "" {
+		out[normalizeBahanIdentity(b, ref)] = true
+	}
+	if arr, ok := params["items"].([]interface{}); ok {
+		for _, el := range arr {
+			if m, ok := el.(map[string]interface{}); ok {
+				if b := getParamString(m, "bahan", "nama_bahan"); b != "" {
+					out[normalizeBahanIdentity(b, ref)] = true
+				}
+			}
+		}
+	}
+	return out
+}
+
+func hasTargetChanged(aksi string, ctxParams, incoming map[string]interface{}, userText string, ref ReferenceData) bool {
+	// 1. Cek ID numerik eksplisit
+	idKeys := []string{"nota_id", "pesanan_id", "kas_id", "pembelian_id", "masak_id", "matang_id", "rusak_id", "pecah_id", "id"}
+	for _, k := range idKeys {
+		oldID, ok1 := getParamInt(ctxParams, k)
+		newID, ok2 := getParamInt(incoming, k)
+		if ok1 && ok2 && oldID > 0 && newID > 0 && oldID != newID {
+			return true
+		}
+	}
+
+	// 2. Cek toko
+	oldToko := getParamString(ctxParams, "toko", "nama_toko")
+	newToko := getParamString(incoming, "toko", "nama_toko")
+	if oldToko != "" && newToko != "" && normalizeTokoIdentity(oldToko, ref) != normalizeTokoIdentity(newToko, ref) {
+		return true
+	}
+
+	// 3. Cek nomor nota
+	oldNoNota := getParamString(ctxParams, "no_nota")
+	newNoNota := getParamString(incoming, "no_nota")
+	if oldNoNota != "" && newNoNota != "" && !strings.EqualFold(strings.TrimSpace(oldNoNota), strings.TrimSpace(newNoNota)) {
+		return true
+	}
+
+	// 4. Cek nama pemesan
+	oldPemesan := getParamString(ctxParams, "nama_pemesan", "pemesan")
+	newPemesan := getParamString(incoming, "nama_pemesan", "pemesan")
+	if oldPemesan != "" && newPemesan != "" && NormalizeText(oldPemesan) != NormalizeText(newPemesan) {
+		return true
+	}
+
+	// 5. Cek resep
+	oldResep := getParamString(ctxParams, "resep", "nama_resep")
+	newResep := getParamString(incoming, "resep", "nama_resep")
+	if oldResep != "" && newResep != "" && normalizeResepIdentity(oldResep, ref) != normalizeResepIdentity(newResep, ref) {
+		return true
+	}
+
+	// 6. Cek bahan (single-bahan maupun pembelian)
+	lText := strings.ToLower(strings.TrimSpace(userText))
+	isAdditive := strings.Contains(lText, "tambah ") || strings.Contains(lText, "tambahkan") || strings.Contains(lText, "sekalian")
+	oldBahans := extractBahanSetFromParams(ctxParams, ref)
+	newBahans := extractBahanSetFromParams(incoming, ref)
+	if len(oldBahans) > 0 && len(newBahans) > 0 && !isAdditive {
+		overlap := false
+		for nb := range newBahans {
+			if oldBahans[nb] {
+				overlap = true
+				break
+			}
+		}
+		if !overlap {
+			return true
+		}
+	}
+
+	// 7. Cek barang untuk aksi single-barang
+	switch aksi {
+	case "tulis_produksi_matang", "tulis_hapus_produksi_matang", "tulis_barang_rusak", "tulis_hapus_barang_rusak", "tulis_tambah_barang", "tulis_ubah_barang":
+		oldBrg := getParamString(ctxParams, "barang", "nama_barang")
+		newBrg := getParamString(incoming, "barang", "nama_barang")
+		if oldBrg != "" && newBrg != "" && normalizeBarangIdentity(oldBrg, ref) != normalizeBarangIdentity(newBrg, ref) {
+			return true
+		}
+	}
+
+	return false
+}
+
+func isNewKasOrPembelianCommand(aksi string, ctxParams, incoming map[string]interface{}, userText string) bool {
+	l := strings.ToLower(strings.TrimSpace(userText))
+	switch aksi {
+	case "tulis_catat_kas":
+		oldNom, hasOldNom := getParamFloat(ctxParams, "nominal", "jumlah")
+		newNom, hasNewNom := getParamFloat(incoming, "nominal", "jumlah")
+		oldKet := NormalizeText(getParamString(ctxParams, "keterangan", "catatan"))
+		newKet := NormalizeText(getParamString(incoming, "keterangan", "catatan"))
+		oldKat := normalizeKategoriKas(getParamString(ctxParams, "kategori"))
+		newKat := normalizeKategoriKas(getParamString(incoming, "kategori"))
+		oldJenis := strings.ToUpper(strings.TrimSpace(getParamString(ctxParams, "jenis")))
+		newJenis := strings.ToUpper(strings.TrimSpace(getParamString(incoming, "jenis")))
+
+		conflicts := 0
+		if hasOldNom && hasNewNom && oldNom != newNom {
+			conflicts++
+		}
+		if oldKet != "" && newKet != "" && oldKet != newKet {
+			conflicts++
+		}
+		if oldKat != "" && newKat != "" && oldKat != newKat {
+			conflicts++
+		}
+		if oldJenis != "" && newJenis != "" && oldJenis != newJenis {
+			conflicts++
+		}
+		// Dua atau lebih field utama berubah sekaligus -> transaksi kas baru
+		if conflicts >= 2 {
+			return true
+		}
+		// Memulai kalimat perintah kas baru sambil menyebut nominal/keterangan saat konteks lama sudah memiliki data kas
+		startsKasCmd := strings.Contains(l, "catat kas") || strings.Contains(l, "catet kas") ||
+			strings.HasPrefix(l, "kas masuk") || strings.HasPrefix(l, "kas keluar") ||
+			strings.HasPrefix(l, "kas metu") || strings.HasPrefix(l, "kas mlebu") ||
+			strings.HasPrefix(l, "pengeluaran ") || strings.HasPrefix(l, "pemasukan ")
+		if startsKasCmd && (hasNewNom || newKet != "") && (hasOldNom || oldKet != "" || getParamString(ctxParams, "tanggal") != "") {
+			return true
+		}
+		// Jika konteks lama sudah lengkap tanggal, dan perintah baru menyebut nominal + keterangan (tanpa tanggal) -> kas baru, jangan warisi tanggal!
+		if getParamString(ctxParams, "tanggal") != "" && getParamString(incoming, "tanggal") == "" && hasNewNom && newKet != "" && conflicts >= 1 {
+			return true
+		}
+	case "tulis_catat_pembelian":
+		isAdditive := strings.Contains(l, "tambah ") || strings.Contains(l, "tambahkan") || strings.Contains(l, "sekalian")
+		startsBeliCmd := strings.Contains(l, "catat pembelian") || strings.Contains(l, "catet pembelian") ||
+			strings.HasPrefix(l, "beli ") || strings.HasPrefix(l, "pembelian ") || strings.HasPrefix(l, "belanja ")
+		if startsBeliCmd && !isAdditive {
+			hasNewItems := false
+			if arr, ok := incoming["items"].([]interface{}); ok && len(arr) > 0 {
+				hasNewItems = true
+			} else if getParamString(incoming, "bahan", "nama_bahan") != "" {
+				hasNewItems = true
+			}
+			if hasNewItems && (getParamString(ctxParams, "tanggal") != "" || ctxParams["items"] != nil) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// ShouldMergeWithContext menentukan apakah pesan baru boleh digabung dengan draf/pratinjau aktif.
+// Aturan B1-B3: bawaannya adalah permintaan BARU. Gabungkan HANYA jika Gemini mengembalikan lanjutan=true
+// DAN kode memastikan target tidak berganti (kecuali koreksi target tegas) serta bukan kas/pembelian baru.
+func ShouldMergeWithContext(aksi string, ctxParams, incoming map[string]interface{}, intent *GeminiIntentResult, userText string, ref ReferenceData) (bool, bool) {
+	if intent == nil || !intent.Lanjutan {
+		return false, false
+	}
+	explicitTargetCorr := intent.KoreksiTarget || isExplicitTargetCorrectionPhrase(userText)
+
+	if hasTargetChanged(aksi, ctxParams, incoming, userText, ref) {
+		if explicitTargetCorr {
+			return true, true
+		}
+		return false, false
+	}
+
+	if !explicitTargetCorr && isNewKasOrPembelianCommand(aksi, ctxParams, incoming, userText) {
+		return false, false
+	}
+
+	return true, explicitTargetCorr
+}
+
+func stripConflictingOldIDs(aksi string, ctxParams, params map[string]interface{}, ref ReferenceData) {
+	if ctxParams == nil || params == nil {
+		return
+	}
+	if oldID, ok := getParamInt(ctxParams, "nota_id"); ok && oldID > 0 {
+		if curID, ok2 := getParamInt(params, "nota_id"); ok2 && curID == oldID {
+			if hasTargetChanged(aksi, ctxParams, params, "", ref) || getParamString(params, "toko", "nama_toko", "no_nota") != "" {
+				delete(params, "nota_id")
+				delete(params, "id")
+			}
+		}
+	}
+	if oldID, ok := getParamInt(ctxParams, "pesanan_id"); ok && oldID > 0 {
+		if curID, ok2 := getParamInt(params, "pesanan_id"); ok2 && curID == oldID {
+			if hasTargetChanged(aksi, ctxParams, params, "", ref) || getParamString(params, "nama_pemesan", "pemesan", "no_nota") != "" {
+				delete(params, "pesanan_id")
+				delete(params, "id")
+			}
+		}
+	}
+	for _, k := range []string{"pembelian_id", "kas_id", "masak_id", "matang_id", "rusak_id", "pecah_id"} {
+		if oldID, ok := getParamInt(ctxParams, k); ok && oldID > 0 {
+			if curID, ok2 := getParamInt(params, k); ok2 && curID == oldID {
+				if hasTargetChanged(aksi, ctxParams, params, "", ref) {
+					delete(params, k)
+					delete(params, "id")
+				}
+			}
+		}
+	}
+}
+
+var (
+	removeSuffixRegex = regexp.MustCompile(`(?i)^(?:yang\s+)?(.+?)\s+(?:tidak\s+jadi|gak\s+jadi|ga\s+jadi|ndak\s+jadi|nggak\s+jadi|batal|dibatalkan|dihapus|dicoret|skip|diskip|tidak\s+usah|gak\s+usah|ga\s+usah)$`)
+	removePrefixRegex = regexp.MustCompile(`(?i)^(?:hapus|hilangkan|coret|buang|batalkan|batalin|cancel|gak\s+usah|ga\s+usah|tidak\s+usah|nggak\s+usah|tanpa)\s+(.+?)(?:\s+saja|\s+aja)?$`)
+)
+
+func extractRemovedItemNames(userText string) []string {
+	t := strings.TrimSpace(userText)
+	if t == "" || IsCancelPhrase(t) {
+		return nil
+	}
+	// Pisahkan per koma / "dan" untuk mendukung beberapa item sekaligus
+	parts := regexp.MustCompile(`(?i)\s*(?:,|;|\bdan\b)\s*`).Split(t, -1)
+	var out []string
+	for _, p := range parts {
+		p = strings.TrimSpace(p)
+		if p == "" {
+			continue
+		}
+		var cand string
+		if m := removeSuffixRegex.FindStringSubmatch(p); len(m) == 2 {
+			cand = strings.TrimSpace(m[1])
+		} else if m := removePrefixRegex.FindStringSubmatch(p); len(m) == 2 {
+			cand = strings.TrimSpace(m[1])
+		}
+		if cand == "" {
+			continue
+		}
+		cand = strings.TrimSpace(regexp.MustCompile(`(?i)^(?:item|barang|bahan|untuk|yang)\s+`).ReplaceAllString(cand, ""))
+		if cand != "" && !strings.EqualFold(cand, "semua") && !strings.EqualFold(cand, "semuanya") {
+			out = append(out, cand)
+		}
+	}
+	return out
+}
+
+func isItemRemovalRequest(aksi string, m map[string]interface{}) bool {
+	if v, ok := getParamBool(m, "hapus", "batal", "remove", "delete"); ok && v {
+		return true
+	}
+	st := strings.ToLower(strings.TrimSpace(getParamString(m, "status", "aksi")))
+	if st == "hapus" || st == "batal" || st == "remove" || st == "delete" {
+		return true
+	}
+	if isCreateItemAction(aksi) {
+		if k, ok := getParamInt(m, "banyak_kirim", "qty_kirim"); ok && k == 0 {
+			if r, hasR := getParamInt(m, "banyak_retur", "qty_retur", "retur"); !hasR || r == 0 {
+				return true
+			}
+		}
+		if b, ok := getParamInt(m, "banyak"); ok && b == 0 {
+			return true
+		}
+		if q, ok := getParamFloat(m, "qty", "jumlah", "qty_hasil"); ok && q == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func itemRawName(m map[string]interface{}) string {
+	if s := getParamString(m, "barang", "nama_barang", "nama_barang_bebas", "nama"); s != "" {
+		return s
+	}
+	return getParamString(m, "bahan", "nama_bahan", "bahan_hasil")
+}
+
+func itemMatchesQueryName(m map[string]interface{}, query string, ref ReferenceData) bool {
+	qNorm := NormalizeText(query)
+	if qNorm == "" {
+		return false
+	}
+	qAlt := strings.TrimSuffix(qNorm, "nya")
+
+	// Cek canonical ID match terlebih dulu
+	if mName := getParamString(m, "barang", "nama_barang", "nama_barang_bebas", "nama"); mName != "" {
+		if h1, _ := matchBarangFromRef(mName, ref); h1 != nil {
+			if h2, _ := matchBarangFromRef(query, ref); h2 != nil && h1.ID == h2.ID {
+				return true
+			}
+			if qAlt != "" && qAlt != qNorm {
+				if h2, _ := matchBarangFromRef(qAlt, ref); h2 != nil && h1.ID == h2.ID {
+					return true
+				}
+			}
+		}
+	}
+	if mName := getParamString(m, "bahan", "nama_bahan", "bahan_hasil"); mName != "" {
+		if h1, _ := matchBahanFromRef(mName, ref); h1 != nil {
+			if h2, _ := matchBahanFromRef(query, ref); h2 != nil && h1.ID == h2.ID {
+				return true
+			}
+			if qAlt != "" && qAlt != qNorm {
+				if h2, _ := matchBahanFromRef(qAlt, ref); h2 != nil && h1.ID == h2.ID {
+					return true
+				}
+			}
+		}
+	}
+
+	eNorm := NormalizeText(itemRawName(m))
+	if eNorm == "" {
+		return false
+	}
+	if eNorm == qNorm || strings.Contains(eNorm, qNorm) || strings.Contains(qNorm, eNorm) {
+		return true
+	}
+	if qAlt != "" && len(qAlt) >= 3 && (eNorm == qAlt || strings.Contains(eNorm, qAlt) || strings.Contains(qAlt, eNorm)) {
+		return true
+	}
+	return false
+}
+
+func itemsMatchInList(existingMap, incomingMap map[string]interface{}, ref ReferenceData) bool {
+	oKey := itemCanonicalKey(existingMap, ref)
+	iKey := itemCanonicalKey(incomingMap, ref)
+	if oKey != "" && iKey != "" && oKey == iKey {
+		return true
+	}
+	incName := itemRawName(incomingMap)
+	if incName == "" {
+		return false
+	}
+	return itemMatchesQueryName(existingMap, incName, ref)
+}
+
+func removeItemsByNames(arr []interface{}, names []string, ref ReferenceData) []interface{} {
+	if len(arr) == 0 || len(names) == 0 {
+		return arr
+	}
+	out := make([]interface{}, 0, len(arr))
+	for _, el := range arr {
+		m, ok := el.(map[string]interface{})
+		if !ok {
+			out = append(out, el)
+			continue
+		}
+		shouldDrop := false
+		for _, nm := range names {
+			if itemMatchesQueryName(m, nm, ref) {
+				shouldDrop = true
+				break
+			}
+		}
+		if !shouldDrop {
+			out = append(out, m)
+		}
+	}
+	return out
+}
+
+// MergeCorrectionParamsWithText menggabungkan koreksi (termasuk hapus item & koreksi target tegas) ke parameter konteks aktif.
+func MergeCorrectionParamsWithText(aksi string, base, incoming map[string]interface{}, userText string, ref ReferenceData, explicitTargetCorr bool) map[string]interface{} {
 	merged := cloneParams(base)
+
+	// Aturan B2: koreksi target tegas pada aksi ubah/batal/hapus wajib mencari ulang ID target!
+	if explicitTargetCorr && isModifyOrDeleteAction(aksi) {
+		for _, k := range []string{"nota_id", "pesanan_id", "pembelian_id", "kas_id", "masak_id", "matang_id", "rusak_id", "pecah_id", "id"} {
+			delete(merged, k)
+		}
+		if getParamString(incoming, "toko", "nama_toko", "nama_pemesan", "pemesan") != "" && getParamString(incoming, "no_nota") == "" {
+			delete(merged, "no_nota")
+		}
+		if getParamString(incoming, "no_nota") != "" && getParamString(incoming, "toko", "nama_toko") == "" {
+			delete(merged, "toko")
+			delete(merged, "nama_toko")
+		}
+	}
+
+	var extraRemovals []string
+	if rawRem, ok := incoming["hapus_items"].([]interface{}); ok {
+		for _, el := range rawRem {
+			if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
+				extraRemovals = append(extraRemovals, s)
+			} else if m, ok := el.(map[string]interface{}); ok {
+				if nm := itemRawName(m); nm != "" {
+					extraRemovals = append(extraRemovals, nm)
+				}
+			}
+		}
+	}
+	if rawRem, ok := incoming["remove_items"].([]interface{}); ok {
+		for _, el := range rawRem {
+			if s, ok := el.(string); ok && strings.TrimSpace(s) != "" {
+				extraRemovals = append(extraRemovals, s)
+			}
+		}
+	}
+	extraRemovals = append(extraRemovals, extractRemovedItemNames(userText)...)
+
 	for k, v := range incoming {
+		if k == "hapus_items" || k == "remove_items" {
+			continue
+		}
 		if v == nil {
 			continue
 		}
@@ -342,10 +818,9 @@ func MergeCorrectionParams(base, incoming map[string]interface{}, ref ReferenceD
 		}
 		if k == "items" || k == "details" || k == "hasil" {
 			incArr, ok := v.([]interface{})
-			if !ok || len(incArr) == 0 {
+			if !ok {
 				continue
 			}
-			// Cari array target di merged
 			targetKey := k
 			if _, exists := merged[targetKey]; !exists {
 				if _, hasItems := merged["items"]; hasItems {
@@ -355,15 +830,34 @@ func MergeCorrectionParams(base, incoming map[string]interface{}, ref ReferenceD
 				}
 			}
 			baseArr, _ := merged[targetKey].([]interface{})
-			if len(baseArr) == 0 {
-				merged[targetKey] = incArr
+			if len(incArr) == 0 {
 				continue
 			}
-			merged[targetKey] = mergeItemSlices(baseArr, incArr, ref)
+			if len(baseArr) == 0 {
+				// Filter out any removal-only items on empty base
+				cleaned := make([]interface{}, 0, len(incArr))
+				for _, el := range incArr {
+					if m, ok := el.(map[string]interface{}); ok && !isItemRemovalRequest(aksi, m) {
+						cleaned = append(cleaned, cloneParams(m))
+					}
+				}
+				merged[targetKey] = cleaned
+				continue
+			}
+			merged[targetKey] = mergeItemSlices(aksi, baseArr, incArr, ref)
 			continue
 		}
 		merged[k] = v
 	}
+
+	if len(extraRemovals) > 0 {
+		for _, key := range []string{"items", "details", "hasil"} {
+			if arr, ok := merged[key].([]interface{}); ok && len(arr) > 0 {
+				merged[key] = removeItemsByNames(arr, extraRemovals, ref)
+			}
+		}
+	}
+
 	return merged
 }
 
@@ -383,7 +877,7 @@ func itemCanonicalKey(m map[string]interface{}, ref ReferenceData) string {
 	return ""
 }
 
-func mergeItemSlices(baseArr, incArr []interface{}, ref ReferenceData) []interface{} {
+func mergeItemSlices(aksi string, baseArr, incArr []interface{}, ref ReferenceData) []interface{} {
 	out := make([]interface{}, 0, len(baseArr)+len(incArr))
 	for _, bEl := range baseArr {
 		if bm, ok := bEl.(map[string]interface{}); ok {
@@ -396,29 +890,43 @@ func mergeItemSlices(baseArr, incArr []interface{}, ref ReferenceData) []interfa
 		if !ok {
 			continue
 		}
-		iKey := itemCanonicalKey(im, ref)
+		removing := isItemRemovalRequest(aksi, im)
+
 		matchedIdx := -1
-		if iKey != "" {
-			for idx, oEl := range out {
-				om, ok := oEl.(map[string]interface{})
-				if !ok {
-					continue
-				}
-				oKey := itemCanonicalKey(om, ref)
-				if oKey == iKey || (oKey != "" && (strings.Contains(oKey, iKey) || strings.Contains(iKey, oKey))) {
-					matchedIdx = idx
-					break
-				}
+		for idx, oEl := range out {
+			om, ok := oEl.(map[string]interface{})
+			if !ok {
+				continue
+			}
+			if itemsMatchInList(om, im, ref) {
+				matchedIdx = idx
+				break
 			}
 		}
+
+		if removing {
+			if matchedIdx >= 0 {
+				out = append(out[:matchedIdx], out[matchedIdx+1:]...)
+			}
+			continue
+		}
+
 		if matchedIdx >= 0 {
 			existing := out[matchedIdx].(map[string]interface{})
 			for fk, fv := range im {
-				if fv == nil {
+				if fv == nil || fk == "hapus" || fk == "batal" || fk == "remove" || fk == "delete" {
 					continue
 				}
 				if s, ok := fv.(string); ok && strings.TrimSpace(s) == "" {
 					continue
+				}
+				// Jangan timpa nama barang/bahan yang sudah lengkap dengan alias pendek (misal "Roti Keju" jangan ditimpa "keju")
+				if fk == "barang" || fk == "nama_barang" || fk == "bahan" || fk == "nama_bahan" {
+					if oldS, ok1 := existing[fk].(string); ok1 && oldS != "" {
+						if newS, ok2 := fv.(string); ok2 && strings.Contains(NormalizeText(oldS), NormalizeText(newS)) && len(NormalizeText(oldS)) > len(NormalizeText(newS)) {
+							continue
+						}
+					}
 				}
 				existing[fk] = fv
 			}

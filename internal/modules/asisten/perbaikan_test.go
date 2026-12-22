@@ -892,3 +892,849 @@ func TestLiveGeminiVerifikasiPerbaikan1Dan5(t *testing.T) {
 	}
 }
 
+// ============================================================================
+// PERBAIKAN 2 (BAGIAN B & C): JANGAN MENCAMPUR PERINTAH BARU DENGAN DRAF/PRATINJAU LAMA
+// ============================================================================
+
+func newMockContextTestServer(t *testing.T) *httptest.Server {
+	t.Helper()
+	return httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		switch r.URL.Path {
+		case "/api/tokos":
+			_, _ = w.Write([]byte(`[{"ID":1,"NamaToko":"Toko A","Alamat":"Jl A","NoTelp":"081"},{"ID":2,"NamaToko":"Toko B","Alamat":"Jl B","NoTelp":"082"}]`))
+		case "/api/barangs":
+			_, _ = w.Write([]byte(`[{"ID":1,"NamaBarang":"Roti Tawar Gandum","HargaDefault":17000},{"ID":2,"NamaBarang":"Roti Keju","HargaDefault":20000},{"ID":3,"NamaBarang":"Bolu Gulung Cokelat","HargaDefault":35000}]`))
+		case "/api/bahan":
+			_, _ = w.Write([]byte(`[{"ID":1,"nama_bahan":"Tepung Terigu Cakra","satuan":"gr","stok":50000,"konversi":[{"ID":1,"bahan_id":1,"nama_satuan":"Sak","nilai_konversi":25000}]},{"ID":2,"nama_bahan":"Gula","satuan":"gr","stok":10000,"konversi":[{"ID":2,"bahan_id":2,"nama_satuan":"Kg","nilai_konversi":1000}]}]`))
+		case "/api/reseps":
+			_, _ = w.Write([]byte(`[]`))
+		case "/api/notas/next-number":
+			tokoID := r.URL.Query().Get("toko_id")
+			tgl := strings.ReplaceAll(r.URL.Query().Get("tanggal"), "-", "")
+			_, _ = w.Write([]byte(fmt.Sprintf(`{"no_nota":"NT/%s/%s-0001"}`, tgl, tokoID)))
+		case "/api/notas":
+			_, _ = w.Write([]byte(`[
+				{"ID":101,"NoNota":"NT/20260812/1-0001","TokoID":1,"NamaTokoSnapshot":"Toko A","TanggalKirim":"2026-08-12","TotalBayar":170000,"Status":"KIRIM","is_lunas":false},
+				{"ID":202,"NoNota":"NT/20260812/2-0001","TokoID":2,"NamaTokoSnapshot":"Toko B","TanggalKirim":"2026-08-12","TotalBayar":200000,"Status":"KIRIM","is_lunas":false}
+			]`))
+		case "/api/notas/101":
+			_, _ = w.Write([]byte(`{
+				"ID":101,"NoNota":"NT/20260812/1-0001","TokoID":1,"NamaTokoSnapshot":"Toko A","TanggalKirim":"2026-08-12",
+				"JumlahKirim":170000,"JumlahRetur":0,"TotalBayar":170000,"Status":"KIRIM","is_lunas":false,
+				"Details":[{"ID":1,"NotaID":101,"BarangID":1,"NamaBarangSnapshot":"Roti Tawar Gandum","BanyakKirim":10,"HargaJual":17000,"BanyakRetur":0}]
+			}`))
+		case "/api/notas/202":
+			_, _ = w.Write([]byte(`{
+				"ID":202,"NoNota":"NT/20260812/2-0001","TokoID":2,"NamaTokoSnapshot":"Toko B","TanggalKirim":"2026-08-12",
+				"JumlahKirim":200000,"JumlahRetur":0,"TotalBayar":200000,"Status":"KIRIM","is_lunas":false,
+				"Details":[{"ID":2,"NotaID":202,"BarangID":2,"NamaBarangSnapshot":"Roti Keju","BanyakKirim":10,"HargaJual":20000,"BanyakRetur":0}]
+			}`))
+		case "/api/kas":
+			_, _ = w.Write([]byte(`{"saldo_saat_ini":3000000,"riwayat":[]}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+}
+
+func TestPerbaikanB_KonteksDrafDanPratinjau(t *testing.T) {
+	if database.DB == nil {
+		database.ConnectDB()
+	}
+	srv := newMockContextTestServer(t)
+	defer srv.Close()
+
+	prevCfg := currentConfig
+	currentConfig = Config{Port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:")}
+	defer func() {
+		currentConfig = prevCfg
+		SetIntentParserForTest(nil)
+	}()
+
+	uc := UserContext{AdminID: 7782, Role: "Superadmin", Token: "mock-token", Kanal: "web"}
+	ctx := context.Background()
+	cleanup := func() {
+		database.DB.Where("admin_id = ?", uc.AdminID).Delete(&models.AsistenPending{})
+		database.DB.Where("admin_id = ?", uc.AdminID).Delete(&models.AsistenLog{})
+	}
+	cleanup()
+	defer cleanup()
+
+	runWithIntent := func(userText string, intent *GeminiIntentResult) AsistenResponse {
+		SetIntentParserForTest(funcIntentParser(func(_ context.Context, _, _ string, _ []byte, _ string) (*GeminiIntentResult, error) {
+			return intent, nil
+		}))
+		return HandleAsistenInput(ctx, uc, userText, nil, "")
+	}
+
+	// =========================================================================
+	// 1. PRATINJAU & DRAF RETUR TOKO A -> "retur Toko B keju 2"
+	// =========================================================================
+	for _, mode := range []string{"pratinjau", "draf"} {
+		for _, advLanjutan := range []bool{false, true} {
+			cleanup()
+			if mode == "pratinjau" {
+				rA := runWithIntent("retur Toko A roti tawar gandum 1", &GeminiIntentResult{
+					Aksi: "tulis_ubah_nota",
+					Params: map[string]interface{}{
+						"toko":  "Toko A",
+						"items": []interface{}{map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_retur": 1}},
+					},
+				})
+				if rA.Status != "dipratinjau" || !strings.Contains(rA.Pesan, "Toko A") {
+					t.Fatalf("[%s] setup retur Toko A gagal: %+v", mode, rA)
+				}
+			} else {
+				// Draf retur Toko A (nota sudah diketahui tapi belum lengkap perubahan)
+				rA := runWithIntent("ubah nota Toko A", &GeminiIntentResult{
+					Aksi:   "tulis_ubah_nota",
+					Params: map[string]interface{}{"toko": "Toko A"},
+				})
+				if rA.Status != "draf" {
+					t.Fatalf("[%s] setup draf retur Toko A gagal: %+v", mode, rA)
+				}
+			}
+
+			// Sekarang kirim perintah retur Toko B keju 2 (uji baik lanjutan=false maupun lanjutan=true yang keliru dari Gemini!)
+			rB := runWithIntent("retur Toko B keju 2", &GeminiIntentResult{
+				Aksi:     "tulis_ubah_nota",
+				Lanjutan: advLanjutan,
+				Params: map[string]interface{}{
+					"toko":  "Toko B",
+					"items": []interface{}{map[string]interface{}{"barang": "keju", "banyak_retur": 2}},
+				},
+			})
+			if rB.Status != "dipratinjau" {
+				t.Fatalf("[%s/lanjutan=%v] retur Toko B harus dipratinjau, dapat: %+v", mode, advLanjutan, rB)
+			}
+			if !strings.Contains(rB.Pesan, "NT/20260812/2-0001") || !strings.Contains(rB.Pesan, "Toko B") || !strings.Contains(rB.Pesan, "Roti Keju retur: 0 → 2") {
+				t.Fatalf("[%s/lanjutan=%v] pratinjau harus untuk Toko B keju 2 saja, dapat:\n%s", mode, advLanjutan, rB.Pesan)
+			}
+			if strings.Contains(rB.Pesan, "Toko A") || strings.Contains(rB.Pesan, "Roti Tawar Gandum") {
+				t.Fatalf("[%s/lanjutan=%v] data Toko A bocor ke pratinjau Toko B:\n%s", mode, advLanjutan, rB.Pesan)
+			}
+		}
+	}
+
+	// =========================================================================
+	// 2. PRATINJAU & DRAF NOTA TOKO A -> "nota Toko B roti tawar 10"
+	//    (harus menanyakan tanggal, barang A tidak ikut!)
+	// =========================================================================
+	for _, mode := range []string{"pratinjau", "draf"} {
+		for _, advLanjutan := range []bool{false, true} {
+			cleanup()
+			if mode == "pratinjau" {
+				rA := runWithIntent("nota Toko A tanggal 2026-08-12 bolu gulung cokelat 5", &GeminiIntentResult{
+					Aksi: "tulis_buat_nota",
+					Params: map[string]interface{}{
+						"toko":          "Toko A",
+						"tanggal_kirim": "2026-08-12",
+						"items":         []interface{}{map[string]interface{}{"barang": "Bolu Gulung Cokelat", "banyak_kirim": 5}},
+					},
+				})
+				if rA.Status != "dipratinjau" {
+					t.Fatalf("[%s] setup nota Toko A gagal: %+v", mode, rA)
+				}
+			} else {
+				// Draf nota Toko A yang sudah punya tanggal & barang A, atau hanya toko & barang A
+				SaveDraft(database.DB, uc, "tulis_buat_nota", WritePrepareResult{
+					NeedsInput: true,
+					DraftParams: map[string]interface{}{
+						"toko":          "Toko A",
+						"tanggal_kirim": "2026-08-12",
+						"items":         []interface{}{map[string]interface{}{"barang": "Bolu Gulung Cokelat", "banyak_kirim": 5}},
+					},
+					MissingFields: []string{"items"},
+				}, nil, time.Now())
+			}
+
+			rB := runWithIntent("nota Toko B roti tawar 10", &GeminiIntentResult{
+				Aksi:     "tulis_buat_nota",
+				Lanjutan: advLanjutan,
+				Params: map[string]interface{}{
+					"toko":  "Toko B",
+					"items": []interface{}{map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 10}},
+				},
+			})
+			if rB.Status != "draf" || rB.PendingID != "" {
+				t.Fatalf("[%s/lanjutan=%v] nota Toko B tanpa tanggal HARUS status=draf, dapat: %+v", mode, advLanjutan, rB)
+			}
+			if !strings.Contains(strings.ToLower(rB.Pesan), "tanggal") {
+				t.Fatalf("[%s/lanjutan=%v] harus menanyakan tanggal kirim, dapat: %s", mode, advLanjutan, rB.Pesan)
+			}
+			_, savedDraft := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+			if savedDraft == nil {
+				t.Fatalf("[%s/lanjutan=%v] draf Toko B tidak tersimpan", mode, advLanjutan)
+			}
+			if getParamString(savedDraft.Params, "tanggal_kirim", "tanggal") != "" {
+				t.Fatalf("[%s/lanjutan=%v] draf Toko B tidak boleh mewarisi tanggal Toko A: %+v", mode, advLanjutan, savedDraft.Params)
+			}
+			rawJSON, _ := json.Marshal(savedDraft.Params)
+			if strings.Contains(string(rawJSON), "Bolu Gulung") || strings.Contains(string(rawJSON), "Toko A") {
+				t.Fatalf("[%s/lanjutan=%v] barang/toko A tidak boleh ikut ke draf Toko B: %s", mode, advLanjutan, string(rawJSON))
+			}
+		}
+	}
+
+	// =========================================================================
+	// 3. KAS KEDUA TANPA TANGGAL (dan PEMBELIAN KEDUA TANPA TANGGAL) — PRATINJAU & DRAF
+	// =========================================================================
+	for _, mode := range []string{"pratinjau", "draf"} {
+		for _, advLanjutan := range []bool{false, true} {
+			cleanup()
+			if mode == "pratinjau" {
+				rK1 := runWithIntent("catat kas keluar rumah tangga 20000 tanggal 2026-08-12 beli gas", &GeminiIntentResult{
+					Aksi: "tulis_catat_kas",
+					Params: map[string]interface{}{
+						"jenis": "KELUAR", "kategori": "RUMAH_TANGGA", "nominal": 20000,
+						"tanggal": "2026-08-12", "keterangan": "beli gas",
+					},
+				})
+				if rK1.Status != "dipratinjau" {
+					t.Fatalf("[%s] setup kas #1 gagal: %+v", mode, rK1)
+				}
+			} else {
+				// Draf kas #1 yang sudah punya tanggal, nominal, kategori (kurang keterangan)
+				rK1 := runWithIntent("catat kas keluar rumah tangga 20000 tanggal 2026-08-12", &GeminiIntentResult{
+					Aksi: "tulis_catat_kas",
+					Params: map[string]interface{}{
+						"jenis": "KELUAR", "kategori": "RUMAH_TANGGA", "nominal": 20000,
+						"tanggal": "2026-08-12",
+					},
+				})
+				if rK1.Status != "draf" {
+					t.Fatalf("[%s] setup draf kas #1 gagal: %+v", mode, rK1)
+				}
+			}
+
+			// Kas kedua tanpa tanggal -> WAJIB tanya tanggal, jangan warisi 2026-08-12 atau nominal/keterangan lama!
+			rK2 := runWithIntent("catat kas keluar rumah tangga 50 ribu beli galon", &GeminiIntentResult{
+				Aksi:     "tulis_catat_kas",
+				Lanjutan: advLanjutan,
+				Params: map[string]interface{}{
+					"jenis": "KELUAR", "kategori": "RUMAH_TANGGA", "nominal": 50000, "keterangan": "beli galon",
+				},
+			})
+			if rK2.Status != "draf" || !strings.Contains(strings.ToLower(rK2.Pesan), "tanggal") {
+				t.Fatalf("[%s/lanjutan=%v] kas kedua tanpa tanggal harus tanya tanggal, dapat: %+v", mode, advLanjutan, rK2)
+			}
+			_, kasDraft := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+			if kasDraft == nil || getParamString(kasDraft.Params, "tanggal") != "" {
+				t.Fatalf("[%s/lanjutan=%v] kas kedua mewarisi tanggal lama: %+v", mode, advLanjutan, kasDraft)
+			}
+
+			// Pembelian kedua tanpa tanggal -> WAJIB tanya tanggal, jangan warisi tanggal/lunas/bahan lama!
+			cleanup()
+			if mode == "pratinjau" {
+				rP1 := runWithIntent("catat pembelian tepung terigu cakra 1 sak total 275000 tanggal 2026-08-12 lunas", &GeminiIntentResult{
+					Aksi: "tulis_catat_pembelian",
+					Params: map[string]interface{}{
+						"tanggal": "2026-08-12", "is_lunas": true,
+						"items": []interface{}{map[string]interface{}{"bahan": "Tepung Terigu Cakra", "qty": 1, "satuan": "Sak", "harga": 275000, "jenis_harga": "total"}},
+					},
+				})
+				if rP1.Status != "dipratinjau" {
+					t.Fatalf("[%s] setup pembelian #1 gagal: %+v", mode, rP1)
+				}
+			} else {
+				rP1 := runWithIntent("catat pembelian tepung terigu cakra 1 sak total 275000 tanggal 2026-08-12", &GeminiIntentResult{
+					Aksi: "tulis_catat_pembelian",
+					Params: map[string]interface{}{
+						"tanggal": "2026-08-12",
+						"items":   []interface{}{map[string]interface{}{"bahan": "Tepung Terigu Cakra", "qty": 1, "satuan": "Sak", "harga": 275000, "jenis_harga": "total"}},
+					},
+				})
+				if rP1.Status != "draf" {
+					t.Fatalf("[%s] setup draf pembelian #1 gagal: %+v", mode, rP1)
+				}
+			}
+			rP2 := runWithIntent("beli gula 2 kg total 30 ribu belum lunas", &GeminiIntentResult{
+				Aksi:     "tulis_catat_pembelian",
+				Lanjutan: advLanjutan,
+				Params: map[string]interface{}{
+					"is_lunas": false,
+					"items":    []interface{}{map[string]interface{}{"bahan": "Gula", "qty": 2, "satuan": "Kg", "harga": 30000, "jenis_harga": "total"}},
+				},
+			})
+			if rP2.Status != "draf" || !strings.Contains(strings.ToLower(rP2.Pesan), "tanggal") {
+				t.Fatalf("[%s/lanjutan=%v] pembelian kedua tanpa tanggal harus tanya tanggal, dapat: %+v", mode, advLanjutan, rP2)
+			}
+			_, beliDraft := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+			bJSON, _ := json.Marshal(beliDraft.Params)
+			if getParamString(beliDraft.Params, "tanggal") != "" || strings.Contains(string(bJSON), "Tepung") {
+				t.Fatalf("[%s/lanjutan=%v] pembelian kedua mewarisi tanggal/bahan lama: %s", mode, advLanjutan, string(bJSON))
+			}
+		}
+	}
+
+	// =========================================================================
+	// 4. "keju 10 saja" — PRATINJAU & DRAF
+	// =========================================================================
+	for _, mode := range []string{"pratinjau", "draf"} {
+		cleanup()
+		initParams := map[string]interface{}{
+			"toko": "Toko A",
+			"items": []interface{}{
+				map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15},
+				map[string]interface{}{"barang": "Roti Keju", "banyak_kirim": 20},
+			},
+		}
+		if mode == "pratinjau" {
+			initParams["tanggal_kirim"] = "2026-08-12"
+		}
+		rInit := runWithIntent("nota Toko A roti tawar gandum 15 dan roti keju 20", &GeminiIntentResult{
+			Aksi:   "tulis_buat_nota",
+			Params: initParams,
+		})
+		if mode == "pratinjau" && rInit.Status != "dipratinjau" {
+			t.Fatalf("[keju 10 saja/%s] setup gagal: %+v", mode, rInit)
+		}
+		if mode == "draf" && rInit.Status != "draf" {
+			t.Fatalf("[keju 10 saja/%s] setup draf gagal: %+v", mode, rInit)
+		}
+
+		rCorr := runWithIntent("keju 10 saja", &GeminiIntentResult{
+			Aksi:     "tulis_buat_nota",
+			Lanjutan: true,
+			Params: map[string]interface{}{
+				"items": []interface{}{map[string]interface{}{"barang": "keju", "banyak_kirim": 10}},
+			},
+		})
+		if mode == "pratinjau" {
+			if rCorr.Status != "dipratinjau" || !strings.Contains(rCorr.Pesan, "Roti Keju: 10 pcs") || !strings.Contains(rCorr.Pesan, "Roti Tawar Gandum: 15 pcs") {
+				t.Fatalf("[keju 10 saja/pratinjau] hasil salah:\n%s", rCorr.Pesan)
+			}
+		} else {
+			if rCorr.Status != "draf" || !strings.Contains(strings.ToLower(rCorr.Pesan), "tanggal") {
+				t.Fatalf("[keju 10 saja/draf] seharusnya tetap draf menanyakan tanggal, dapat: %+v", rCorr)
+			}
+			// Lengkapi tanggal -> pratinjau harus berisi 15 dan 10!
+			rDone := HandleAsistenInput(ctx, uc, "tanggal 2026-08-12", nil, "")
+			if rDone.Status != "dipratinjau" || !strings.Contains(rDone.Pesan, "Roti Keju: 10 pcs") || !strings.Contains(rDone.Pesan, "Roti Tawar Gandum: 15 pcs") {
+				t.Fatalf("[keju 10 saja/draf->done] hasil salah:\n%s", rDone.Pesan)
+			}
+		}
+	}
+
+	// =========================================================================
+	// 5. "keju tidak jadi" — PRATINJAU & DRAF (hapus:true DAN list tersisa)
+	// =========================================================================
+	for _, mode := range []string{"pratinjau", "draf"} {
+		for _, withHapusFlag := range []bool{true, false} {
+			cleanup()
+			initParams := map[string]interface{}{
+				"toko": "Toko A",
+				"items": []interface{}{
+					map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15},
+					map[string]interface{}{"barang": "Roti Keju", "banyak_kirim": 20},
+				},
+			}
+			if mode == "pratinjau" {
+				initParams["tanggal_kirim"] = "2026-08-12"
+			}
+			rInit := runWithIntent("nota Toko A roti tawar gandum 15 dan roti keju 20", &GeminiIntentResult{
+				Aksi:   "tulis_buat_nota",
+				Params: initParams,
+			})
+			if (mode == "pratinjau" && rInit.Status != "dipratinjau") || (mode == "draf" && rInit.Status != "draf") {
+				t.Fatalf("[keju tidak jadi/%s] setup gagal: %+v", mode, rInit)
+			}
+
+			var incParams map[string]interface{}
+			if withHapusFlag {
+				incParams = map[string]interface{}{
+					"items": []interface{}{map[string]interface{}{"barang": "keju", "hapus": true}},
+				}
+			} else {
+				// Skenario Gemini mengirim sisa daftar tanpa field hapus:true
+				incParams = map[string]interface{}{
+					"items": []interface{}{map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15}},
+				}
+			}
+			rRem := runWithIntent("keju tidak jadi", &GeminiIntentResult{
+				Aksi:     "tulis_buat_nota",
+				Lanjutan: true,
+				Params:   incParams,
+			})
+			if mode == "pratinjau" {
+				if rRem.Status != "dipratinjau" || strings.Contains(rRem.Pesan, "Keju") || !strings.Contains(rRem.Pesan, "Roti Tawar Gandum: 15 pcs") {
+					t.Fatalf("[keju tidak jadi/pratinjau/hapus=%v] Keju harus terhapus dari pratinjau:\n%s", withHapusFlag, rRem.Pesan)
+				}
+			} else {
+				if rRem.Status != "draf" {
+					t.Fatalf("[keju tidak jadi/draf/hapus=%v] harus tetap draf, dapat: %+v", withHapusFlag, rRem)
+				}
+				rDone := HandleAsistenInput(ctx, uc, "tanggal 2026-08-12", nil, "")
+				if rDone.Status != "dipratinjau" || strings.Contains(rDone.Pesan, "Keju") || !strings.Contains(rDone.Pesan, "Roti Tawar Gandum: 15 pcs") {
+					t.Fatalf("[keju tidak jadi/draf->done/hapus=%v] Keju harus terhapus:\n%s", withHapusFlag, rDone.Pesan)
+				}
+			}
+		}
+	}
+}
+
+func TestPerbaikanB4_NotaIDConflictAndExplicitTargetCorrection(t *testing.T) {
+	if database.DB == nil {
+		database.ConnectDB()
+	}
+	srv := newMockContextTestServer(t)
+	defer srv.Close()
+
+	prevCfg := currentConfig
+	currentConfig = Config{Port: strings.TrimPrefix(srv.URL, "http://127.0.0.1:")}
+	defer func() {
+		currentConfig = prevCfg
+		SetIntentParserForTest(nil)
+	}()
+
+	uc := UserContext{AdminID: 7783, Role: "Superadmin", Token: "mock-token", Kanal: "web"}
+	ctx := context.Background()
+	ref := ReferenceData{
+		Tokos: []RefToko{{ID: 1, NamaToko: "Toko A"}, {ID: 2, NamaToko: "Toko B"}},
+	}
+	cleanup := func() {
+		database.DB.Where("admin_id = ?", uc.AdminID).Delete(&models.AsistenPending{})
+		database.DB.Where("admin_id = ?", uc.AdminID).Delete(&models.AsistenLog{})
+	}
+	cleanup()
+	defer cleanup()
+
+	// B4: nota_id=101 (Toko A) bertentangan dengan toko="Toko B" -> wajib cari ulang ke nota #202 (Toko B)!
+	nota, early := resolveNotaTarget(ctx, uc, map[string]interface{}{
+		"nota_id": 101,
+		"toko":    "Toko B",
+	}, ref)
+	if early != nil || nota == nil || nota.ID != 202 || nota.NamaTokoSnapshot != "Toko B" {
+		t.Fatalf("B4 gagal (toko vs nota_id): nota=%+v early=%+v", nota, early)
+	}
+
+	// B4: nota_id=101 bertentangan dengan no_nota="NT/20260812/2-0001" -> wajib cari ulang ke #202!
+	nota2, early2 := resolveNotaTarget(ctx, uc, map[string]interface{}{
+		"nota_id": 101,
+		"no_nota": "NT/20260812/2-0001",
+	}, ref)
+	if early2 != nil || nota2 == nil || nota2.ID != 202 {
+		t.Fatalf("B4 gagal (no_nota vs nota_id): nota=%+v early=%+v", nota2, early2)
+	}
+
+	// B2: Koreksi target tegas ("tokonya salah, harusnya Toko B") pada tulis_ubah_nota ->
+	// boleh mengganti target tetapi ID target (#101) wajib dihapus dan dicari ulang ke #202!
+	runWithIntent := func(userText string, intent *GeminiIntentResult) AsistenResponse {
+		SetIntentParserForTest(funcIntentParser(func(_ context.Context, _, _ string, _ []byte, _ string) (*GeminiIntentResult, error) {
+			return intent, nil
+		}))
+		return HandleAsistenInput(ctx, uc, userText, nil, "")
+	}
+
+	r1 := runWithIntent("retur Toko A roti keju 2", &GeminiIntentResult{
+		Aksi: "tulis_ubah_nota",
+		Params: map[string]interface{}{
+			"toko":  "Toko A",
+			"items": []interface{}{map[string]interface{}{"barang": "Roti Keju", "banyak_retur": 2}},
+		},
+	})
+	if r1.Status != "dipratinjau" || !strings.Contains(r1.Pesan, "NT/20260812/1-0001") {
+		t.Fatalf("setup koreksi target gagal: %+v", r1)
+	}
+
+	r2 := runWithIntent("tokonya salah, harusnya Toko B", &GeminiIntentResult{
+		Aksi:          "tulis_ubah_nota",
+		Lanjutan:      true,
+		KoreksiTarget: true,
+		Params:        map[string]interface{}{"toko": "Toko B"},
+	})
+	if r2.Status != "dipratinjau" || !strings.Contains(r2.Pesan, "NT/20260812/2-0001") || !strings.Contains(r2.Pesan, "Toko B") {
+		t.Fatalf("koreksi target tegas pada ubah nota harus mencari ulang ke nota Toko B (#202), dapat:\n%s", r2.Pesan)
+	}
+}
+
+func TestLiveGeminiPerbaikan2(t *testing.T) {
+	if os.Getenv("RUN_LIVE_GEMINI_2") != "1" {
+		t.Skip("set RUN_LIVE_GEMINI_2=1 untuk menjalankan uji Gemini asli Perbaikan 2 (maks 15 panggilan)")
+	}
+	if database.DB == nil {
+		database.ConnectDB()
+	}
+	cfg := LoadConfigFromEnv()
+	if !cfg.IsAktif() {
+		t.Fatalf("Asisten tidak aktif di environment (model=%q)", cfg.GeminiModel)
+	}
+	currentConfig = cfg
+	rateLimiter.Reset()
+
+	realClient := NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiModel)
+	rec := &liveRecordingParser{real: realClient}
+	SetIntentParserForTest(rec)
+	defer SetIntentParserForTest(nil)
+
+	authSuper, err := GenerateTelegramJWT(database.DB, 1, time.Now())
+	if err != nil {
+		t.Fatalf("gagal buat JWT: %v", err)
+	}
+	uc := UserContext{
+		AdminID:     authSuper.Admin.ID,
+		Role:        authSuper.RoleName,
+		Permissions: authSuper.Permissions,
+		Token:       authSuper.Token,
+		Kanal:       "web",
+	}
+	ctx := context.Background()
+	ref := FetchReferenceData(ctx, uc)
+
+	type live2Res struct {
+		No          int    `json:"no"`
+		Nama        string `json:"nama"`
+		KonteksAwal string `json:"konteks_awal"`
+		Ucapan      string `json:"ucapan"`
+		GeminiJSON  string `json:"gemini_json"`
+		GeminiError string `json:"gemini_error,omitempty"`
+		StatusResp  string `json:"status_resp"`
+		PesanResp   string `json:"pesan_resp"`
+		Hasil       string `json:"hasil"`
+		Catatan     string `json:"catatan"`
+	}
+	toJSON := func(in *GeminiIntentResult) string {
+		if in == nil {
+			return "(tidak ada JSON — error/kuota)"
+		}
+		b, _ := json.Marshal(in)
+		return string(b)
+	}
+	var results []live2Res
+
+	callLive := func(ucapan string) (AsistenResponse, *GeminiIntentResult, error) {
+		if rec.callCount > 0 {
+			time.Sleep(7 * time.Second)
+		}
+		rec.lastIntent = nil
+		rec.lastErr = nil
+		resp := HandleAsistenInput(ctx, uc, ucapan, nil, "")
+		return resp, rec.lastIntent, rec.lastErr
+	}
+	clearCtx := func() {
+		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+		CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
+	}
+
+	// 1. Pratinjau retur Toko A (Bakery Berkah Solo) -> "retur Catering Makmur Jaya chiffon 2"
+	clearCtx()
+	var notaTokoA models.Nota
+	if err := database.DB.Where("toko_id = ? AND is_lunas = ?", 1, false).Order("id desc").First(&notaTokoA).Error; err != nil {
+		t.Fatalf("gagal cari nota Bakery Berkah Solo: %v", err)
+	}
+	prepReturA := prepareUbahNota(ctx, uc, map[string]interface{}{
+		"no_nota": notaTokoA.NoNota,
+		"items":   []interface{}{map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_retur": 1}},
+	}, ref)
+	if !prepReturA.Ready {
+		t.Fatalf("gagal seed pratinjau retur Toko A (%s): %+v", notaTokoA.NoNota, prepReturA)
+	}
+	_, _ = SavePendingPreview(database.DB, uc, "tulis_ubah_nota", prepReturA, prepReturA.DraftParams, time.Now())
+	u1 := "retur Catering Makmur Jaya chiffon 2"
+	r1, g1, e1 := callLive(u1)
+	h1, c1 := "GAGAL", ""
+	if e1 != nil {
+		h1, c1 = "BELUM TERUJI", e1.Error()
+	} else if r1.Status == "dipratinjau" && strings.Contains(r1.Pesan, "Catering Makmur Jaya") && strings.Contains(r1.Pesan, "NT/20260501/2-71833") && !strings.Contains(r1.Pesan, "Bakery Berkah Solo") && !strings.Contains(r1.Pesan, "Roti Tawar Gandum") {
+		h1, c1 = "LULUS", "Perintah baru untuk Catering Makmur Jaya tidak mencampur nota_id/items Bakery Berkah Solo."
+	} else {
+		c1 = "Status=" + r1.Status + ", pesan=" + truncateStr(r1.Pesan, 150)
+	}
+	results = append(results, live2Res{1, "Pratinjau retur Toko A -> retur Toko B", "PRATINJAU retur " + notaTokoA.NoNota + " (Bakery Berkah Solo)", u1, toJSON(g1), errStr(e1), r1.Status, r1.Pesan, h1, c1})
+	t.Logf("[1] %s | JSON=%s | status=%s", h1, toJSON(g1), r1.Status)
+
+	// 2. Pratinjau nota Toko A -> "nota Catering Makmur Jaya roti tawar gandum 10" (wajib tanya tanggal, barang A tidak ikut!)
+	clearCtx()
+	prepNotaA := prepareBuatNota(ctx, uc, map[string]interface{}{
+		"toko":          "Bakery Berkah Solo",
+		"tanggal_kirim": "2026-08-12",
+		"items":         []interface{}{map[string]interface{}{"barang": "Bolu Gulung Cokelat", "banyak_kirim": 5}},
+	}, ref)
+	if !prepNotaA.Ready {
+		t.Fatalf("gagal seed pratinjau nota Toko A: %+v", prepNotaA)
+	}
+	_, _ = SavePendingPreview(database.DB, uc, "tulis_buat_nota", prepNotaA, prepNotaA.DraftParams, time.Now())
+	u2 := "nota Catering Makmur Jaya roti tawar gandum 10"
+	r2, g2, e2 := callLive(u2)
+	_, d2 := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+	d2Bytes, _ := json.Marshal(d2)
+	h2, c2 := "GAGAL", ""
+	if e2 != nil {
+		h2, c2 = "BELUM TERUJI", e2.Error()
+	} else if r2.Status == "draf" && strings.Contains(strings.ToLower(r2.Pesan), "tanggal") && d2 != nil && getParamString(d2.Params, "tanggal_kirim", "tanggal") == "" && !strings.Contains(string(d2Bytes), "Bolu Gulung") && !strings.Contains(string(d2Bytes), "Bakery Berkah") {
+		h2, c2 = "LULUS", "Menanyakan tanggal kirim (status=draf), tidak mewarisi tanggal/barang Toko A."
+	} else {
+		c2 = "Status=" + r2.Status + ", draft=" + string(d2Bytes)
+	}
+	results = append(results, live2Res{2, "Pratinjau nota Toko A -> nota Toko B tanpa tanggal", "PRATINJAU nota Bakery Berkah Solo 2026-08-12 Bolu Gulung Cokelat 5", u2, toJSON(g2), errStr(e2), r2.Status, r2.Pesan, h2, c2})
+	t.Logf("[2] %s | JSON=%s | status=%s", h2, toJSON(g2), r2.Status)
+
+	// 3. Kas kedua tanpa tanggal setelah pratinjau kas #1
+	clearCtx()
+	prepKas1 := prepareCatatKas(ctx, uc, map[string]interface{}{
+		"jenis": "KELUAR", "kategori": "RUMAH_TANGGA", "nominal": 20000,
+		"tanggal": "2026-08-12", "keterangan": "beli gas elpiji",
+	}, ref)
+	if !prepKas1.Ready {
+		t.Fatalf("gagal seed pratinjau kas #1: %+v", prepKas1)
+	}
+	_, _ = SavePendingPreview(database.DB, uc, "tulis_catat_kas", prepKas1, prepKas1.DraftParams, time.Now())
+	u3 := "Catat kas keluar rumah tangga 50 ribu beli galon"
+	r3, g3, e3 := callLive(u3)
+	_, d3 := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+	h3, c3 := "GAGAL", ""
+	if e3 != nil {
+		h3, c3 = "BELUM TERUJI", e3.Error()
+	} else if r3.Status == "draf" && strings.Contains(strings.ToLower(r3.Pesan), "tanggal") && d3 != nil && getParamString(d3.Params, "tanggal") == "" {
+		h3, c3 = "LULUS", "Kas kedua tanpa tanggal tetap menanyakan tanggal, tidak mewarisi 2026-08-12 dari kas #1."
+	} else {
+		c3 = "Status=" + r3.Status + ", pesan=" + truncateStr(r3.Pesan, 150)
+	}
+	results = append(results, live2Res{3, "Kas kedua tanpa tanggal (setelah pratinjau kas #1)", "PRATINJAU kas KELUAR RUMAH_TANGGA 20.000 2026-08-12 beli gas", u3, toJSON(g3), errStr(e3), r3.Status, r3.Pesan, h3, c3})
+	t.Logf("[3] %s | JSON=%s | status=%s", h3, toJSON(g3), r3.Status)
+
+	// 4. Koreksi "chiffon 10 saja" setelah pratinjau nota Bakery Berkah Solo (2 item)
+	clearCtx()
+	prepNota2Item := prepareBuatNota(ctx, uc, map[string]interface{}{
+		"toko":          "Bakery Berkah Solo",
+		"tanggal_kirim": "2026-08-12",
+		"items": []interface{}{
+			map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15},
+			map[string]interface{}{"barang": "Chiffon", "banyak_kirim": 20},
+		},
+	}, ref)
+	if !prepNota2Item.Ready {
+		t.Fatalf("gagal seed pratinjau 2 item: %+v", prepNota2Item)
+	}
+	oldID4, _ := SavePendingPreview(database.DB, uc, "tulis_buat_nota", prepNota2Item, prepNota2Item.DraftParams, time.Now())
+	u4 := "chiffon 10 saja"
+	r4, g4, e4 := callLive(u4)
+	h4, c4 := "GAGAL", ""
+	if e4 != nil {
+		h4, c4 = "BELUM TERUJI", e4.Error()
+	} else if r4.Status == "dipratinjau" && r4.PendingID != oldID4 && strings.Contains(r4.Pesan, "Chiffon: 10 pcs") && strings.Contains(r4.Pesan, "Roti Tawar Gandum: 15 pcs") {
+		h4, c4 = "LULUS", "Koreksi lanjutan=true mengubah Chiffon 20->10 pcs sambil mempertahankan Roti Tawar Gandum 15 pcs & membatalkan pratinjau lama."
+	} else {
+		c4 = "Status=" + r4.Status + ", pesan=" + truncateStr(r4.Pesan, 150)
+	}
+	results = append(results, live2Res{4, "Koreksi 'chiffon 10 saja' (pratinjau aktif)", "PRATINJAU nota Bakery Berkah Solo: Roti Tawar Gandum 15, Chiffon 20", u4, toJSON(g4), errStr(e4), r4.Status, r4.Pesan, h4, c4})
+	t.Logf("[4] %s | JSON=%s | status=%s", h4, toJSON(g4), r4.Status)
+
+	// 5. Koreksi "chiffon tidak jadi" (melanjutkan pratinjau #4 -> Chiffon WAJIB terhapus!)
+	u5 := "chiffon tidak jadi"
+	r5, g5, e5 := callLive(u5)
+	h5, c5 := "GAGAL", ""
+	if e5 != nil {
+		h5, c5 = "BELUM TERUJI", e5.Error()
+	} else if r5.Status == "dipratinjau" && !strings.Contains(r5.Pesan, "Chiffon") && strings.Contains(r5.Pesan, "Roti Tawar Gandum: 15 pcs") {
+		h5, c5 = "LULUS", "Chiffon dihapus dari daftar; pratinjau baru hanya berisi Roti Tawar Gandum 15 pcs."
+	} else {
+		c5 = "Status=" + r5.Status + ", pesan=" + truncateStr(r5.Pesan, 150)
+	}
+	results = append(results, live2Res{5, "Koreksi 'chiffon tidak jadi' (hapus 1 item)", "PRATINJAU nota Bakery Berkah Solo: Roti Tawar Gandum 15, Chiffon 10", u5, toJSON(g5), errStr(e5), r5.Status, r5.Pesan, h5, c5})
+	t.Logf("[5] %s | JSON=%s | status=%s", h5, toJSON(g5), r5.Status)
+
+	// 6. "mau buat nota Bakery Berkah Solo" (Rule 5 & 'mau' bukan hari ini)
+	clearCtx()
+	u6 := "mau buat nota Bakery Berkah Solo"
+	r6, g6, e6 := callLive(u6)
+	h6, c6 := "GAGAL", ""
+	if e6 != nil {
+		h6, c6 = "BELUM TERUJI", e6.Error()
+	} else if r6.Status == "draf" && r6.PendingID == "" && strings.Contains(strings.ToLower(r6.Pesan), "tanggal") && g6 != nil && g6.Aksi == "tulis_buat_nota" {
+		h6, c6 = "LULUS", "Mengembalikan tulis_buat_nota tanpa tanggal_kirim; draf menanyakan tanggal & barang."
+	} else {
+		c6 = "Status=" + r6.Status + ", pesan=" + truncateStr(r6.Pesan, 150)
+	}
+	results = append(results, live2Res{6, "'mau buat nota <toko>' (Rule 5 & Perbaikan #1)", "(kosong)", u6, toJSON(g6), errStr(e6), r6.Status, r6.Pesan, h6, c6})
+	t.Logf("[6] %s | JSON=%s | status=%s", h6, toJSON(g6), r6.Status)
+
+	// 7. Pembelian harga ambigu (qty=2 tanpa 'total'/'per sak')
+	clearCtx()
+	u7 := "Catat pembelian tepung terigu cakra 2 sak 275 ribu tanggal 2026-08-12 belum lunas"
+	r7, g7, e7 := callLive(u7)
+	h7, c7 := "GAGAL", ""
+	if e7 != nil {
+		h7, c7 = "BELUM TERUJI", e7.Error()
+	} else if r7.Status == "draf" && strings.Contains(strings.ToLower(r7.Pesan), "total") && strings.Contains(strings.ToLower(r7.Pesan), "per") {
+		h7, c7 = "LULUS", "Harga ambigu pada qty=2 ditanyakan (Total vs Per Sak) dengan 2 tombol."
+	} else {
+		c7 = "Status=" + r7.Status + ", pesan=" + truncateStr(r7.Pesan, 150)
+	}
+	results = append(results, live2Res{7, "Pembelian harga ambigu (Perbaikan #5)", "(kosong)", u7, toJSON(g7), errStr(e7), r7.Status, r7.Pesan, h7, c7})
+	t.Logf("[7] %s | JSON=%s | status=%s", h7, toJSON(g7), r7.Status)
+
+	// 8. Audio OGG Opus (dibuat dengan ffmpeg/libopus — LULUS HANYA jika transkrip DAN aksinya benar!)
+	if oggPath := os.Getenv("LIVE_OGG_OPUS_PATH"); oggPath != "" {
+		clearCtx()
+		time.Sleep(7 * time.Second)
+		oggBytes, errRead := os.ReadFile(oggPath)
+		if errRead != nil {
+			results = append(results, live2Res{8, "Audio OGG Opus (ffmpeg/libopus)", "(kosong)", oggPath, "", errRead.Error(), "gagal", "", "BELUM TERUJI", "File OGG tidak dapat dibaca"})
+		} else {
+			rec.lastIntent = nil
+			rec.lastErr = nil
+			r8 := HandleAsistenInput(ctx, uc, "", oggBytes, "audio/ogg")
+			h8, c8 := "GAGAL", ""
+			if rec.lastErr != nil {
+				h8, c8 = "GAGAL", rec.lastErr.Error()
+			} else if rec.lastIntent != nil {
+				tr := strings.ToLower(rec.lastIntent.Transkrip)
+				trOK := strings.Contains(tr, "saldo") && strings.Contains(tr, "kas")
+				aksiOK := rec.lastIntent.Aksi == "baca_kas"
+				if trOK && aksiOK {
+					h8 = "LULUS"
+					c8 = fmt.Sprintf("Transkrip akurat (%q) DAN aksi benar (%s) dari OGG Opus libopus (%d bytes).", rec.lastIntent.Transkrip, rec.lastIntent.Aksi, len(oggBytes))
+				} else {
+					h8 = "GAGAL"
+					c8 = fmt.Sprintf("Syarat audio ketat tidak terpenuhi: transkrip=%q (ok=%v), aksi=%q (ok=%v).", rec.lastIntent.Transkrip, trOK, rec.lastIntent.Aksi, aksiOK)
+				}
+			}
+			results = append(results, live2Res{8, "Audio OGG Opus (ffmpeg/libopus)", "(kosong)", fmt.Sprintf("[audio/ogg libopus %d bytes — 'Berapa saldo kas sekarang?']", len(oggBytes)), toJSON(rec.lastIntent), errStr(rec.lastErr), r8.Status, r8.Pesan, h8, c8})
+			t.Logf("[8 OGG libopus] %s | JSON=%s | status=%s", h8, toJSON(rec.lastIntent), r8.Status)
+		}
+	}
+
+	// 9. Bonus uji status DRAF dengan Gemini asli: draf nota Toko A -> "nota Catering Makmur Jaya roti tawar gandum 10"
+	clearCtx()
+	SaveDraft(database.DB, uc, "tulis_buat_nota", WritePrepareResult{
+		NeedsInput: true,
+		DraftParams: map[string]interface{}{
+			"toko":  "Bakery Berkah Solo",
+			"items": []interface{}{map[string]interface{}{"barang": "Bolu Gulung Cokelat", "banyak_kirim": 5}},
+		},
+		MissingFields: []string{"tanggal_kirim"},
+	}, nil, time.Now())
+	u9 := "nota Catering Makmur Jaya roti tawar gandum 10"
+	r9, g9, e9 := callLive(u9)
+	_, d9 := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+	d9Bytes, _ := json.Marshal(d9)
+	h9, c9 := "GAGAL", ""
+	if e9 != nil {
+		h9, c9 = "BELUM TERUJI", e9.Error()
+	} else if r9.Status == "draf" && strings.Contains(strings.ToLower(r9.Pesan), "tanggal") && d9 != nil && !strings.Contains(string(d9Bytes), "Bolu Gulung") && !strings.Contains(string(d9Bytes), "Bakery Berkah") {
+		h9, c9 = "LULUS", "Dari draf nota Toko A, perintah baru Toko B menanyakan tanggal dan tidak membawa barang Toko A."
+	} else {
+		c9 = "Status=" + r9.Status + ", draft=" + string(d9Bytes)
+	}
+	results = append(results, live2Res{9, "Draf nota Toko A -> nota Toko B tanpa tanggal", "DRAF nota Bakery Berkah Solo (Bolu Gulung Cokelat 5, tanpa tanggal)", u9, toJSON(g9), errStr(e9), r9.Status, r9.Pesan, h9, c9})
+	t.Logf("[9] %s | JSON=%s | status=%s", h9, toJSON(g9), r9.Status)
+
+	// 10. Bonus uji status DRAF dengan Gemini asli: draf nota 2 item -> "chiffon tidak jadi"
+	clearCtx()
+	SaveDraft(database.DB, uc, "tulis_buat_nota", WritePrepareResult{
+		NeedsInput: true,
+		DraftParams: map[string]interface{}{
+			"toko": "Bakery Berkah Solo",
+			"items": []interface{}{
+				map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15},
+				map[string]interface{}{"barang": "Chiffon", "banyak_kirim": 20},
+			},
+		},
+		MissingFields: []string{"tanggal_kirim"},
+	}, nil, time.Now())
+	u10 := "chiffon tidak jadi"
+	r10, g10, e10 := callLive(u10)
+	_, d10 := GetActiveDraft(database.DB, uc.AdminID, uc.Kanal, time.Now())
+	d10Bytes, _ := json.Marshal(d10)
+	h10, c10 := "GAGAL", ""
+	if e10 != nil {
+		h10, c10 = "BELUM TERUJI", e10.Error()
+	} else if r10.Status == "draf" && d10 != nil && !strings.Contains(string(d10Bytes), "Chiffon") && strings.Contains(string(d10Bytes), "Roti Tawar Gandum") {
+		h10, c10 = "LULUS", "Pada status draf, 'chiffon tidak jadi' menghapus Chiffon sambil mempertahankan Roti Tawar Gandum."
+	} else {
+		c10 = "Status=" + r10.Status + ", draft=" + string(d10Bytes)
+	}
+	results = append(results, live2Res{10, "Draf nota 2 item -> 'chiffon tidak jadi'", "DRAF nota Bakery Berkah Solo (Roti Tawar Gandum 15, Chiffon 20, tanpa tanggal)", u10, toJSON(g10), errStr(e10), r10.Status, r10.Pesan, h10, c10})
+	t.Logf("[10] %s | JSON=%s | status=%s", h10, toJSON(g10), r10.Status)
+
+	if rec.callCount > 15 {
+		t.Fatalf("total panggilan Gemini (%d) melebihi batas maksimal 15!", rec.callCount)
+	}
+
+	if outJSON := os.Getenv("OUT_LIVE_2_JSON"); outJSON != "" {
+		b, _ := json.MarshalIndent(map[string]interface{}{
+			"model":      cfg.GeminiModel,
+			"total_call": rec.callCount,
+			"timestamp":  time.Now().Format("2006-01-02 15:04:05"),
+			"results":    results,
+		}, "", "  ")
+		_ = os.WriteFile(outJSON, b, 0644)
+	}
+	t.Logf("Total panggilan Gemini asli Perbaikan 2: %d (maks 15)", rec.callCount)
+}
+
+func TestLiveGeminiPerbaikan2Case4Only(t *testing.T) {
+	if os.Getenv("RUN_LIVE_GEMINI_2_CASE4") != "1" {
+		t.Skip("set RUN_LIVE_GEMINI_2_CASE4=1 untuk mengulang khusus skenario #4 (1 panggilan)")
+	}
+	if database.DB == nil {
+		database.ConnectDB()
+	}
+	cfg := LoadConfigFromEnv()
+	if !cfg.IsAktif() {
+		t.Fatalf("Asisten tidak aktif (model=%q)", cfg.GeminiModel)
+	}
+	currentConfig = cfg
+	rateLimiter.Reset()
+
+	realClient := NewGeminiClient(cfg.GeminiAPIKey, cfg.GeminiModel)
+	rec := &liveRecordingParser{real: realClient}
+	SetIntentParserForTest(rec)
+	defer SetIntentParserForTest(nil)
+
+	authSuper, err := GenerateTelegramJWT(database.DB, 1, time.Now())
+	if err != nil {
+		t.Fatalf("gagal buat JWT: %v", err)
+	}
+	uc := UserContext{
+		AdminID:     authSuper.Admin.ID,
+		Role:        authSuper.RoleName,
+		Permissions: authSuper.Permissions,
+		Token:       authSuper.Token,
+		Kanal:       "web",
+	}
+	ctx := context.Background()
+	ref := FetchReferenceData(ctx, uc)
+
+	CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
+	CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
+	prepNota2Item := prepareBuatNota(ctx, uc, map[string]interface{}{
+		"toko":          "Bakery Berkah Solo",
+		"tanggal_kirim": "2026-08-12",
+		"items": []interface{}{
+			map[string]interface{}{"barang": "Roti Tawar Gandum", "banyak_kirim": 15},
+			map[string]interface{}{"barang": "Chiffon", "banyak_kirim": 20},
+		},
+	}, ref)
+	if !prepNota2Item.Ready {
+		t.Fatalf("gagal seed pratinjau 2 item: %+v", prepNota2Item)
+	}
+	oldID, _ := SavePendingPreview(database.DB, uc, "tulis_buat_nota", prepNota2Item, prepNota2Item.DraftParams, time.Now())
+	r4 := HandleAsistenInput(ctx, uc, "chiffon 10 saja", nil, "")
+	b, _ := json.Marshal(rec.lastIntent)
+	t.Logf("[4-retry] calls=%d | err=%v | JSON=%s | status=%s | oldID=%s newID=%s\n%s",
+		rec.callCount, rec.lastErr, string(b), r4.Status, oldID, r4.PendingID, r4.Pesan)
+	if rec.lastErr != nil {
+		t.Fatalf("Gemini error: %v", rec.lastErr)
+	}
+	if r4.Status != "dipratinjau" || r4.PendingID == oldID || !strings.Contains(r4.Pesan, "Chiffon: 10 pcs") || !strings.Contains(r4.Pesan, "Roti Tawar Gandum: 15 pcs") {
+		t.Fatalf("Koreksi 'chiffon 10 saja' gagal: status=%s pesan=%s", r4.Status, r4.Pesan)
+	}
+	if outPath := os.Getenv("OUT_LIVE_2_CASE4_JSON"); outPath != "" {
+		resBytes, _ := json.MarshalIndent(map[string]interface{}{
+			"no":          4,
+			"nama":        "Koreksi 'chiffon 10 saja' (pratinjau aktif, retry setelah 503)",
+			"ucapan":      "chiffon 10 saja",
+			"gemini_json": string(b),
+			"status_resp": r4.Status,
+			"pesan_resp":  r4.Pesan,
+			"hasil":       "LULUS",
+			"total_call":  rec.callCount,
+		}, "", "  ")
+		_ = os.WriteFile(outPath, resBytes, 0644)
+	}
+}
+
+
