@@ -87,8 +87,8 @@ func (k *kiriman9) SendMessage(_ context.Context, _ int64, teks string, m *Inlin
 	return nil
 }
 
-// siapkanData9 menulis data uji langsung ke database salinan uji_p9_* (bukan database utama).
-func siapkanData9(t *testing.T) UserContext {
+// siapkanUji9 menyiapkan koneksi dan akun uji, hanya di database salinan uji_p9_* (bukan database utama).
+func siapkanUji9(t *testing.T) UserContext {
 	t.Helper()
 	if !strings.HasPrefix(os.Getenv("DB_NAME"), "uji_p9_") {
 		t.Fatal("uji ini hanya boleh berjalan di database salinan uji_p9_*")
@@ -102,6 +102,17 @@ func siapkanData9(t *testing.T) UserContext {
 		SetDisableAutoNarratorForTest(false)
 		SetIntentParserForTest(nil)
 	})
+	a, err := GenerateTelegramJWT(database.DB, 1, time.Now())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return UserContext{AdminID: 1, Role: a.RoleName, Permissions: a.Permissions, Token: a.Token, Kanal: "web"}
+}
+
+// siapkanData9 menambah data uji Perbaikan 9 langsung ke database salinan.
+func siapkanData9(t *testing.T) UserContext {
+	t.Helper()
+	uc := siapkanUji9(t)
 	po := func(id int, nama, lunas string) {
 		tgl, isLunas := "NULL", lunas != "belum"
 		if isLunas && lunas != "" {
@@ -121,11 +132,7 @@ func siapkanData9(t *testing.T) UserContext {
 		sql9(t, fmt.Sprintf(`INSERT INTO nota_details (nota_id,barang_id,nama_barang_snapshot,harga_jual,banyak_kirim,harga_kirim) VALUES (%d,1,'Roti Tawar Gandum',17000,10,170000)`, 9200+i))
 	}
 	po(9300, "Tanpa Tanggal", "")
-	a, err := GenerateTelegramJWT(database.DB, 1, time.Now())
-	if err != nil {
-		t.Fatal(err)
-	}
-	return UserContext{AdminID: 1, Role: a.RoleName, Permissions: a.Permissions, Token: a.Token, Kanal: "web"}
+	return uc
 }
 
 var jam9 = []string{"00:00", "03:00", "06:59", "07:00", "23:59"}

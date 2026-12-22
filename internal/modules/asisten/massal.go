@@ -330,6 +330,7 @@ var (
 	reSelesaiSesi      = regexp.MustCompile(`(?i)^(?:selesai|sudah\s+selesai|selesai\s+input|tutup\s+sesi|akhiri\s+sesi|buat\s+pratinjau|lihat\s+pratinjau|pratinjau|rampung|wis\s+rampung)$`)
 	reGantiTanggalSesi = regexp.MustCompile(`(?i)^(?:ganti|ubah|pindah)\s+tanggal(?:\s+(?:ke|jadi|menjadi))?\s+(.+)$`)
 	reTanggalBtn       = regexp.MustCompile(`(?i)^tanggal\s+(\d{4}-\d{2}-\d{2})$`)
+	reTanggalLunasBtn  = regexp.MustCompile(`(?i)^tanggal_lunas\s+(\d{4}-\d{2}-\d{2})$`)
 	reKategoriHeader   = regexp.MustCompile(`(?i)\b(rumah\s+tangga|rt|prive|bahan(?:\s+baku)?|belanja\s+bahan|gajian|gaji|kasbon|pinjaman)\s*:`)
 )
 
@@ -342,6 +343,10 @@ func parsePhraseDate(phrase string, nowWIB time.Time) (string, bool) {
 	}
 	if m := reTanggalBtn.FindStringSubmatch(p); len(m) == 2 && IsValidDateYYYYMMDD(m[1]) {
 		return m[1], true
+	}
+	// Nilai tombol tanggal lunas bukan ketikan: "2026-12-05" di dalamnya jangan terbaca sebagai 12-05 (hari-bulan)
+	if reTanggalLunasBtn.MatchString(p) {
+		return "", false
 	}
 	// Strip awalan "tanggal" / "tgl"
 	pClean := strings.TrimSpace(regexp.MustCompile(`(?i)^(?:untuk\s+)?(?:tanggal|tgl\.?)\s+`).ReplaceAllString(p, ""))
@@ -1959,9 +1964,12 @@ func applyQuickFixToBatchItem(it *BatchActionItem, iss *BatchItemIssue, reply st
 		}
 	}
 
-	// Tombol "Hari ini"/"Kemarin" untuk tanggal lunas PO bernilai "tanggal_lunas YYYY-MM-DD"
-	if it.Aksi == "tulis_ubah_pesanan" {
-		r = strings.TrimPrefix(r, "tanggal_lunas ")
+	// Tombol "Hari ini"/"Kemarin" dari DateLunasQuickButtons bernilai "tanggal_lunas YYYY-MM-DD"
+	switch it.Aksi {
+	case "tulis_ubah_nota", "tulis_ubah_status_pembelian", "tulis_ubah_pesanan":
+		if m := reTanggalLunasBtn.FindStringSubmatch(r); len(m) == 2 && IsValidDateYYYYMMDD(m[1]) {
+			r = m[1]
+		}
 	}
 
 	// Tanggal
