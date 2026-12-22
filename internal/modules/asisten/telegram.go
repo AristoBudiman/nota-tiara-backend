@@ -611,5 +611,12 @@ func sendAsistenResponseToTelegram(ctx context.Context, sender TelegramSender, c
 		markup = &InlineKeyboardMarkup{InlineKeyboard: rows}
 	}
 
-	_ = sender.SendMessage(ctx, chatID, resp.Pesan, markup)
+	chunks := SplitTelegramMessage(resp.Pesan, 3800)
+	for i, chunk := range chunks {
+		var chunkMarkup *InlineKeyboardMarkup
+		if i == len(chunks)-1 {
+			chunkMarkup = markup
+		}
+		_ = sender.SendMessage(ctx, chatID, chunk, chunkMarkup)
+	}
 }

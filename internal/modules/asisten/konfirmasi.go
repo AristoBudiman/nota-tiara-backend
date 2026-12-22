@@ -1840,7 +1840,11 @@ func HandleKonfirmasiWithDB(ctx context.Context, db *gorm.DB, uc UserContext, pe
 	if !pending.Kedaluwarsa.After(now) {
 		_ = db.Model(&models.AsistenPending{}).Where("id = ?", pending.ID).Update("dipakai", true).Error
 		CatatLogAsisten(uc.AdminID, uc.Kanal, "konfirmasi:"+pendingID, pending.Aksi, "dibatalkan", 0, "kedaluwarsa")
-		return AsistenResponse{Status: "ditolak", Aksi: pending.Aksi, Pesan: "Konfirmasi sudah kedaluwarsa (melebihi 5 menit). Silakan ulangi permintaan."}
+		batas := "5 menit"
+		if pending.Aksi == AksiMassal {
+			batas = "15 menit"
+		}
+		return AsistenResponse{Status: "ditolak", Aksi: pending.Aksi, Pesan: fmt.Sprintf("Konfirmasi sudah kedaluwarsa (melebihi %s). Silakan ulangi permintaan.", batas)}
 	}
 
 	// Claim atomik agar tombol Simpan/Batal tidak bisa diproses 2 kali
@@ -1849,6 +1853,10 @@ func HandleKonfirmasiWithDB(ctx context.Context, db *gorm.DB, uc UserContext, pe
 		Update("dipakai", true)
 	if res.Error != nil || res.RowsAffected == 0 {
 		return AsistenResponse{Status: "ditolak", Aksi: pending.Aksi, Pesan: "Konfirmasi ini sudah pernah diproses sebelumnya."}
+	}
+
+	if pending.Aksi == AksiMassal {
+		return HandleKonfirmasiMassal(ctx, db, uc, pending, aksiTombol, now)
 	}
 
 	if aksiTombol == "batal" {

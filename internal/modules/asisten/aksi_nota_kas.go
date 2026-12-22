@@ -151,16 +151,59 @@ func resolveNotaTarget(ctx context.Context, uc UserContext, params map[string]in
 		return nil, &WritePrepareResult{Rejected: true, Message: "Nota yang dimaksud tidak ditemukan."}
 	}
 	if len(candidates) > 1 {
+		// Khusus retur tanpa nota_id/no_nota: prioritaskan nota KIRIM yang belum diretur (Req 6)
+		if isReturRequest(params) {
+			var kirimUnreturned []notaFullAPI
+			for _, c := range candidates {
+				if c.Status == "KIRIM" && c.JumlahRetur == 0 {
+					kirimUnreturned = append(kirimUnreturned, c)
+				}
+			}
+			if len(kirimUnreturned) == 1 {
+				full, err := fetchNotaByIDInternal(ctx, uc, kirimUnreturned[0].ID)
+				if err != nil {
+					return nil, &WritePrepareResult{Rejected: true, Message: "Gagal mengambil detail nota: " + err.Error()}
+				}
+				return full, nil
+			}
+			if len(kirimUnreturned) > 1 {
+				candidates = kirimUnreturned
+			}
+		} else if isPelunasanRequest(params) {
+			// Khusus pelunasan tanpa nota_id/no_nota: prioritaskan nota aktif belum lunas (Req 5)
+			var unpaid []notaFullAPI
+			for _, c := range candidates {
+				if !c.IsLunas && c.Status != "DIBATALKAN" {
+					unpaid = append(unpaid, c)
+				}
+			}
+			if len(unpaid) == 1 {
+				full, err := fetchNotaByIDInternal(ctx, uc, unpaid[0].ID)
+				if err != nil {
+					return nil, &WritePrepareResult{Rejected: true, Message: "Gagal mengambil detail nota: " + err.Error()}
+				}
+				return full, nil
+			}
+			if len(unpaid) > 1 {
+				candidates = unpaid
+			}
+		}
 		limit := 5
 		if len(candidates) < limit {
 			limit = len(candidates)
 		}
-		btns := make([]TombolPilihan, 0, limit)
+		btns := make([]TombolPilihan, 0, limit+1)
 		for i := 0; i < limit; i++ {
 			c := candidates[i]
 			btns = append(btns, TombolPilihan{
 				Label: fmt.Sprintf("%s (%s - %s)", c.NoNota, FormatTanggalIndo(c.TanggalKirim), FormatRupiah(c.TotalBayar)),
 				Nilai: fmt.Sprintf("nota_id:%d", c.ID),
+			})
+		}
+		if isPelunasanRequest(params) && !isReturRequest(params) {
+			btns = append(btns, TombolPilihan{
+				Label: fmt.Sprintf("Semua (%d nota)", len(candidates)),
+				Nilai: "semua_nota:true",
 			})
 		}
 		return nil, &WritePrepareResult{
@@ -597,6 +640,12 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 			if req.HasRetur {
 				details[foundIdx].BanyakRetur = req.BanyakRetur
 			}
+			if details[foundIdx].BanyakRetur > details[foundIdx].BanyakKirim {
+				return WritePrepareResult{
+					Rejected: true,
+					Message:  fmt.Sprintf("Retur %s (%d pcs) tidak boleh melebihi jumlah kirim (%d pcs) pada nota %s.", brg.NamaBarang, details[foundIdx].BanyakRetur, details[foundIdx].BanyakKirim, nota.NoNota),
+				}
+			}
 			if details[foundIdx].BanyakKirim != oldK {
 				changes = append(changes, fmt.Sprintf("• %s kirim: %d → %d pcs", brg.NamaBarang, oldK, details[foundIdx].BanyakKirim))
 			}
@@ -604,6 +653,12 @@ func prepareUbahNota(ctx context.Context, uc UserContext, params map[string]inte
 				changes = append(changes, fmt.Sprintf("• %s retur: %d → %d pcs", brg.NamaBarang, oldR, details[foundIdx].BanyakRetur))
 			}
 		} else {
+			if req.BanyakKirim > 0 && req.BanyakRetur > req.BanyakKirim {
+				return WritePrepareResult{
+					Rejected: true,
+					Message:  fmt.Sprintf("Retur %s (%d pcs) tidak boleh melebihi jumlah kirim (%d pcs) pada nota %s.", brg.NamaBarang, req.BanyakRetur, req.BanyakKirim, nota.NoNota),
+				}
+			}
 			details = append(details, editDetail{
 				ID:          0,
 				BarangID:    brg.ID,

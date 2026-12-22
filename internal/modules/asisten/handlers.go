@@ -103,7 +103,7 @@ func PostPesanHandler(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Pesan tidak boleh kosong"})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	resp := HandleAsistenInput(ctx, uc, pesan, nil, "")
@@ -185,7 +185,7 @@ func PostSuaraHandler(c *fiber.Ctx) error {
 		})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	resp := HandleAsistenInput(ctx, uc, "", data, mimeType)
@@ -235,7 +235,7 @@ func PostKonfirmasiHandler(c *fiber.Ctx) error {
 		return c.Status(fiber.StatusBadRequest).JSON(fiber.Map{"error": "Aksi harus 'simpan' atau 'batal'"})
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 	defer cancel()
 
 	resp := HandleKonfirmasi(ctx, uc, pendingID, aksi)
@@ -281,7 +281,7 @@ func PostTelegramWebhookHandler(c *fiber.Ctx) error {
 	}
 
 	go func(u TelegramUpdate) {
-		ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), 120*time.Second)
 		defer cancel()
 		if telegramClient != nil {
 			ProcessTelegramUpdateWith(ctx, database.DB, currentConfig, telegramClient, u)

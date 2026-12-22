@@ -43,9 +43,17 @@ func NewGeminiClient(apiKey, model string) *GeminiClient {
 	}
 }
 
+type GeminiSubAction struct {
+	Aksi   string                 `json:"aksi"`
+	Params map[string]interface{} `json:"params"`
+}
+
 type GeminiIntentResult struct {
 	Aksi          string                 `json:"aksi"`
 	Params        map[string]interface{} `json:"params"`
+	DaftarAksi    []GeminiSubAction      `json:"daftar_aksi,omitempty"`
+	TanggalUmum   string                 `json:"tanggal_umum,omitempty"`
+	KategoriAktif string                 `json:"kategori_aktif,omitempty"`
 	Pertanyaan    string                 `json:"pertanyaan"`
 	Transkrip     string                 `json:"transkrip,omitempty"`
 	Lanjutan      bool                   `json:"lanjutan,omitempty"`
@@ -150,11 +158,16 @@ func (g *GeminiClient) ParseIntent(ctx context.Context, systemPrompt, userText s
 		if err == nil {
 			g.setThinkingMode(mode)
 			parsed, parseErr := parseGeminiIntentJSON(rawText)
-			if parseErr != nil {
-				log.Printf("⚠️ Asisten Gemini gagal parse JSON (model=%s): %v", g.Model, parseErr)
-				return nil, ErrGeminiSibuk
+			if parseErr == nil {
+				return parsed, nil
 			}
-			return parsed, nil
+			log.Printf("⚠️ Asisten Gemini gagal parse JSON (model=%s), mencoba ulang 1x: %v", g.Model, parseErr)
+			if rawText2, _, _, err2 := g.callGenerateContent(ctx, systemPrompt, parts, mode); err2 == nil {
+				if parsed2, parseErr2 := parseGeminiIntentJSON(rawText2); parseErr2 == nil {
+					return parsed2, nil
+				}
+			}
+			return nil, ErrGeminiSibuk
 		}
 		lastErr = err
 		if rejectedThinking {
@@ -321,6 +334,12 @@ func parseGeminiIntentJSON(raw string) (*GeminiIntentResult, error) {
 		res.Params = map[string]interface{}{}
 	}
 	res.Aksi = strings.TrimSpace(res.Aksi)
+	for i := range res.DaftarAksi {
+		res.DaftarAksi[i].Aksi = strings.TrimSpace(res.DaftarAksi[i].Aksi)
+		if res.DaftarAksi[i].Params == nil {
+			res.DaftarAksi[i].Params = map[string]interface{}{}
+		}
+	}
 	return &res, nil
 }
 
