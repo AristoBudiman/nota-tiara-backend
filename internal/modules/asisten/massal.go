@@ -423,19 +423,26 @@ func extractLastKategoriHeader(text string) string {
 	return normalizeKategoriKas(raw)
 }
 
-// handleSesiControlCommand menangani perintah kontrol sesi deterministik (mulai, isi tanggal sesi, ganti tanggal, selesai, batal).
-func handleSesiControlCommand(ctx context.Context, uc UserContext, trimmed string, activeSesiRec *models.AsistenPending, activeSesi *SesiHarianPayload, now time.Time) (AsistenResponse, bool) {
+// handleSesiControlCommand menangani perintah kontrol sesi deterministik (mulai, isi tanggal sesi, ganti tanggal, selesai, batal, hapus item di sesi).
+// Mengembalikan (resp, handled, trailingNotes, sesiRec, sesiPayload).
+// Jika trailingNotes != "" (mis. "mulai input kemarin, gas 25 ribu, parkir 5 ribu" atau "ganti tanggal ke 2026-12-20, parkir 5 ribu"),
+// sesi sudah dibuka/diubah dan caller melanjutkan pemrosesan trailingNotes ke dalam sesi yang sama tanpa kehilangan catatan!
+func handleSesiControlCommand(ctx context.Context, uc UserContext, rawInput string, activeSesiRec *models.AsistenPending, activeSesi *SesiHarianPayload, now time.Time) (AsistenResponse, bool, string, *models.AsistenPending, *SesiHarianPayload) {
 	nowWIB := NowWIB()
+	cleaned := CleanCommandTranscript(rawInput)
+	if cleaned == "" {
+		return AsistenResponse{}, false, "", activeSesiRec, activeSesi
+	}
 
-	// 1. Perintah "mulai input ..."
-	if m := reMulaiSesi.FindStringSubmatch(trimmed); len(m) >= 2 {
+	// 1. Perintah "mulai input ..." (termasuk "mulai input tanggal X, <catatan>")
+	if m := reMulaiSesi.FindStringSubmatch(cleaned); len(m) >= 2 {
 		rest := strings.TrimSpace(m[1])
 		// Batalkan draf/pratinjau lama agar tidak tercampur
 		CancelActiveDrafts(database.DB, uc.AdminID, uc.Kanal)
 		CancelActiveBatchDrafts(database.DB, uc.AdminID, uc.Kanal)
 		CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
 
-		tgl, hasTgl := parsePhraseDate(rest, nowWIB)
+		tgl, hasTgl, trailing := extractLeadingDateAndRemainder(rest, nowWIB)
 		if !hasTgl {
 			sp := &SesiHarianPayload{
 				AwaitingTanggal: true,
@@ -444,13 +451,13 @@ func handleSesiControlCommand(ctx context.Context, uc UserContext, trimmed strin
 			}
 			_, _ = SaveOrUpdateSesi(database.DB, uc, nil, sp, now)
 			msg := "Baik, sesi input harian siap dibuka. Tanggal berapa untuk sesi ini?"
-			CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "sesi", 0, msg)
+			CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "sesi", 0, msg)
 			return AsistenResponse{
 				Status: "sesi",
 				Aksi:   AksiSesiHarian,
 				Pesan:  msg,
 				Tombol: DateQuickButtons(),
-			}, true
+			}, true, "", nil, sp
 		}
 		sp := &SesiHarianPayload{
 			Tanggal:         tgl,
@@ -458,88 +465,146 @@ func handleSesiControlCommand(ctx context.Context, uc UserContext, trimmed strin
 			DibukaPada:      now,
 			TerakhirAktif:   now,
 		}
-		_, _ = SaveOrUpdateSesi(database.DB, uc, nil, sp, now)
+		newID, _ := SaveOrUpdateSesi(database.DB, uc, nil, sp, now)
+		newRec := &models.AsistenPending{ID: newID, AdminID: uc.AdminID, Kanal: uc.Kanal, Status: StatusSesiHarian, Aksi: AksiSesiHarian}
+		if trailing != "" {
+			// Pembuka sesi disertai catatan langsung: kembalikan trailing untuk diproses & ditambahkan ke sesi!
+			return AsistenResponse{
+				Status: "sesi",
+				Aksi:   AksiSesiHarian,
+				Pesan:  fmt.Sprintf("Sesi input harian tanggal %s dibuka.", FormatTanggalIndo(tgl)),
+			}, false, trailing, newRec, sp
+		}
 		msg := fmt.Sprintf("Sesi input harian tanggal %s dibuka (berlaku 60 menit).\nKirim catatan-catatan Anda secara bertahap (teks atau suara). Ketik 'selesai' untuk melihat pratinjau gabungan atau 'batal' untuk membatalkan.", FormatTanggalIndo(tgl))
-		CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "sesi", 0, msg)
-		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true
+		CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "sesi", 0, msg)
+		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true, "", newRec, sp
 	}
 
 	if activeSesi == nil {
-		return AsistenResponse{}, false
+		return AsistenResponse{}, false, "", activeSesiRec, activeSesi
 	}
 
 	// 2. Jika sesi sedang menunggu tanggal pembukaan
 	if activeSesi.AwaitingTanggal {
-		if IsCancelPhrase(trimmed) {
+		if IsCancelPhrase(cleaned) {
 			CancelActiveSesi(database.DB, uc.AdminID, uc.Kanal)
 			msg := "Sesi input dibatalkan. Tidak ada data yang disimpan."
-			CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "dibatalkan", 0, msg)
-			return AsistenResponse{Status: "dibatalkan", Aksi: AksiSesiHarian, Pesan: msg}, true
+			CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "dibatalkan", 0, msg)
+			return AsistenResponse{Status: "dibatalkan", Aksi: AksiSesiHarian, Pesan: msg}, true, "", nil, nil
 		}
-		if strings.Contains(strings.ToLower(trimmed), "tanggal lain") {
+		if strings.Contains(strings.ToLower(cleaned), "tanggal lain") {
 			return AsistenResponse{
 				Status: "sesi",
 				Aksi:   AksiSesiHarian,
 				Pesan:  "Silakan ketik tanggal yang diinginkan untuk sesi ini (misalnya 2026-12-21 atau 'kemarin').",
-			}, true
+			}, true, "", activeSesiRec, activeSesi
 		}
-		if tgl, ok := parsePhraseDate(trimmed, nowWIB); ok {
+		if tgl, ok, trailing := extractLeadingDateAndRemainder(cleaned, nowWIB); ok {
 			activeSesi.Tanggal = tgl
 			activeSesi.AwaitingTanggal = false
 			_, _ = SaveOrUpdateSesi(database.DB, uc, activeSesiRec, activeSesi, now)
+			if trailing != "" {
+				return AsistenResponse{
+					Status: "sesi",
+					Aksi:   AksiSesiHarian,
+					Pesan:  fmt.Sprintf("Sesi input harian tanggal %s dibuka.", FormatTanggalIndo(tgl)),
+				}, false, trailing, activeSesiRec, activeSesi
+			}
 			msg := fmt.Sprintf("Sesi input harian tanggal %s dibuka (berlaku 60 menit).\nSilakan kirim catatan-catatan Anda, lalu ketik 'selesai' untuk pratinjau atau 'batal'.", FormatTanggalIndo(tgl))
-			CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "sesi", 0, msg)
-			return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true
+			CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "sesi", 0, msg)
+			return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true, "", activeSesiRec, activeSesi
 		}
 		return AsistenResponse{
 			Status: "sesi",
 			Aksi:   AksiSesiHarian,
 			Pesan:  "Tanggal sesi belum terbaca. Mohon sebutkan tanggalnya (misalnya 'kemarin', 'hari ini', atau '2026-12-21').",
 			Tombol: DateQuickButtons(),
-		}, true
+		}, true, "", activeSesiRec, activeSesi
 	}
 
-	// 3. Batal sesi
-	if IsCancelPhrase(trimmed) || strings.EqualFold(trimmed, "batal sesi") || strings.EqualFold(trimmed, "batalkan sesi") {
+	// 3. Batal sesi (pastikan "nomor 4 hapus" tidak pernah masuk sini)
+	if !reNomorHapus.MatchString(cleaned) && (IsCancelPhrase(cleaned) || strings.EqualFold(cleaned, "batal sesi") || strings.EqualFold(cleaned, "batalkan sesi")) {
 		CancelActiveSesi(database.DB, uc.AdminID, uc.Kanal)
 		msg := "Sesi input harian dibatalkan. Tidak ada data yang disimpan."
-		CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "dibatalkan", 0, msg)
-		return AsistenResponse{Status: "dibatalkan", Aksi: AksiSesiHarian, Pesan: msg}, true
+		CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "dibatalkan", 0, msg)
+		return AsistenResponse{Status: "dibatalkan", Aksi: AksiSesiHarian, Pesan: msg}, true, "", nil, nil
 	}
 
-	// 4. Ganti tanggal sesi (hanya berlaku untuk catatan sesudahnya)
-	if m := reGantiTanggalSesi.FindStringSubmatch(trimmed); len(m) >= 2 {
-		tgl, ok := parsePhraseDate(m[1], nowWIB)
+	// 3b. Hapus satu catatan di dalam sesi aktif ("hapus nomor X" / "nomor X hapus" / "hapus terakhir") agar pengguna bisa memperbaiki sesi yang ditolak
+	if m := reNomorHapus.FindStringSubmatch(cleaned); len(m) >= 3 {
+		numStr := m[1]
+		if numStr == "" {
+			numStr = m[2]
+		}
+		no, _ := strconv.Atoi(numStr)
+		if no < 1 || no > len(activeSesi.Items) {
+			return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: fmt.Sprintf("Catatan nomor %d tidak ada (sesi saat ini berisi %d catatan).", no, len(activeSesi.Items))}, true, "", activeSesiRec, activeSesi
+		}
+		removed := shortItemAddedLine(activeSesi.Items[no-1])
+		activeSesi.Items = append(activeSesi.Items[:no-1], activeSesi.Items[no:]...)
+		_, _ = SaveOrUpdateSesi(database.DB, uc, activeSesiRec, activeSesi, now)
+		msg := fmt.Sprintf("Catatan nomor %d (%s) dihapus dari sesi. Sisa %d catatan di sesi %s. Lanjutkan atau ketik 'selesai'.", no, removed, len(activeSesi.Items), FormatTanggalIndo(activeSesi.Tanggal))
+		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true, "", activeSesiRec, activeSesi
+	}
+	if strings.EqualFold(cleaned, "hapus terakhir") || strings.EqualFold(cleaned, "hapus catatan terakhir") {
+		if len(activeSesi.Items) == 0 {
+			return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: "Belum ada catatan di sesi ini."}, true, "", activeSesiRec, activeSesi
+		}
+		removed := shortItemAddedLine(activeSesi.Items[len(activeSesi.Items)-1])
+		activeSesi.Items = activeSesi.Items[:len(activeSesi.Items)-1]
+		_, _ = SaveOrUpdateSesi(database.DB, uc, activeSesiRec, activeSesi, now)
+		msg := fmt.Sprintf("Catatan terakhir (%s) dihapus dari sesi. Sisa %d catatan di sesi %s. Lanjutkan atau ketik 'selesai'.", removed, len(activeSesi.Items), FormatTanggalIndo(activeSesi.Tanggal))
+		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true, "", activeSesiRec, activeSesi
+	}
+
+	// 4. Ganti tanggal sesi (termasuk "ganti tanggal ke Y, <catatan>" — hanya berlaku untuk catatan sesudahnya)
+	if m := reGantiTanggalSesi.FindStringSubmatch(cleaned); len(m) >= 2 {
+		tgl, ok, trailing := extractLeadingDateAndRemainder(m[1], nowWIB)
 		if !ok {
 			return AsistenResponse{
 				Status: "sesi",
 				Aksi:   AksiSesiHarian,
 				Pesan:  "Tanggal baru tidak dikenali. Contoh: 'ganti tanggal ke 2026-12-20' atau 'ganti tanggal ke kemarin'.",
-			}, true
+			}, true, "", activeSesiRec, activeSesi
 		}
 		activeSesi.Tanggal = tgl
 		_, _ = SaveOrUpdateSesi(database.DB, uc, activeSesiRec, activeSesi, now)
+		if trailing != "" {
+			return AsistenResponse{
+				Status: "sesi",
+				Aksi:   AksiSesiHarian,
+				Pesan:  fmt.Sprintf("Tanggal sesi diganti ke %s (hanya untuk catatan sesudahnya).", FormatTanggalIndo(tgl)),
+			}, false, trailing, activeSesiRec, activeSesi
+		}
 		msg := fmt.Sprintf("Tanggal sesi diganti ke %s (hanya berlaku untuk catatan sesudahnya; %d catatan sebelumnya tetap memakai tanggal masing-masing).", FormatTanggalIndo(tgl), len(activeSesi.Items))
-		CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiSesiHarian, "sesi", 0, msg)
-		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true
+		CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiSesiHarian, "sesi", 0, msg)
+		return AsistenResponse{Status: "sesi", Aksi: AksiSesiHarian, Pesan: msg}, true, "", activeSesiRec, activeSesi
 	}
 
-	// 5. Selesai sesi -> bangun pratinjau / draf massal gabungan
-	if reSelesaiSesi.MatchString(trimmed) {
+	// 5. Selesai sesi -> bangun pratinjau / draf massal gabungan.
+	// Perbaikan 6 (Req 4): Tutup sesi HANYA setelah pratinjau atau draf massal berhasil dibuat!
+	// Kalau ditolak, sesi dan semua catatannya TETAP ADA dan jelaskan cara memperbaikinya.
+	if reSelesaiSesi.MatchString(cleaned) {
 		if len(activeSesi.Items) == 0 {
 			return AsistenResponse{
 				Status: "sesi",
 				Aksi:   AksiSesiHarian,
 				Pesan:  fmt.Sprintf("Belum ada catatan di sesi tanggal %s. Kirim minimal 1 catatan dulu, atau ketik 'batal'.", FormatTanggalIndo(activeSesi.Tanggal)),
-			}, true
+			}, true, "", activeSesiRec, activeSesi
 		}
 		ref := FetchReferenceData(ctx, uc)
-		CancelActiveSesi(database.DB, uc.AdminID, uc.Kanal)
-		resp := FinalizeBatchItems(ctx, uc, activeSesi.Items, activeSesi.Tanggal, activeSesi.ActiveKategori, ref, trimmed, "")
-		return resp, true
+		resp := FinalizeBatchItems(ctx, uc, activeSesi.Items, activeSesi.Tanggal, activeSesi.ActiveKategori, ref, rawInput, "")
+		if resp.Status == "dipratinjau" || resp.Status == "draf" {
+			CancelActiveSesi(database.DB, uc.AdminID, uc.Kanal)
+			return resp, true, "", nil, nil
+		}
+		// Ditolak / gagal -> pertahankan sesi dan semua catatannya, perpanjang TTL, dan beri petunjuk perbaikan!
+		_, _ = SaveOrUpdateSesi(database.DB, uc, activeSesiRec, activeSesi, now)
+		resp.Pesan += fmt.Sprintf("\n\nSesi tanggal %s dan seluruh %d catatan Anda TETAP TERSIMPAN (tidak hilang). Cara memperbaiki: ketik 'hapus nomor <N>' atau 'hapus terakhir' untuk mengurangi/membuang catatan bermasalah, lalu ketik 'selesai' lagi (atau 'batal' untuk membatalkan sesi).", FormatTanggalIndo(activeSesi.Tanggal), len(activeSesi.Items))
+		return resp, true, "", activeSesiRec, activeSesi
 	}
 
-	return AsistenResponse{}, false
+	return AsistenResponse{}, false, "", activeSesiRec, activeSesi
 }
 
 // =============================================================================
@@ -1550,9 +1615,13 @@ func FinalizeBatchItems(ctx context.Context, uc UserContext, rawItems []BatchAct
 		totalKeluar += keluar
 
 		var stepWarns []string
-		// Peringatan duplikat / mirip data yang sudah ada
+		// Peringatan duplikat / mirip data yang sudah ada di DB
 		for _, dw := range detectDuplicateWarnings(it.Aksi, stepParams, prep, cache) {
 			stepWarns = append(stepWarns, fmt.Sprintf("⚠️ Nomor %d: %s", nomor, dw))
+		}
+		// Peringatan duplikat / ganda antar-catatan di dalam daftar massal yang sama
+		for _, iw := range detectIntraBatchDuplicateWarnings(it.Aksi, stepParams, prep, steps) {
+			stepWarns = append(stepWarns, fmt.Sprintf("⚠️ Nomor %d: %s", nomor, iw))
 		}
 		// Peringatan tanggal > 60 hari dengan tahun (Perbaikan 4)
 		warnProbe := AppendDistantDateWarning("OK", stepParams, nowWIB)
@@ -1743,8 +1812,8 @@ var (
 	reBatchChoiceBtn   = regexp.MustCompile(`^batch_choice:(\d+):(.+)$`)
 	reSemuaTanggal     = regexp.MustCompile(`(?i)^semua\s+(?:tanggal|tgl\.?)\s+(.+)$`)
 	reSemuaLunas       = regexp.MustCompile(`(?i)^semua\s+(lunas|sudah\s+lunas|belum\s+lunas|hutang)$`)
-	reNomorHapus       = regexp.MustCompile(`(?i)^(?:(?:nomor|no\.?|#)\s*(\d+)\s+(?:hapus|tidak\s+jadi|gak\s+jadi|buang|batal)|(?:hapus|buang)\s+(?:nomor|no\.?|#)\s*(\d+))$`)
-	reNomorJadi        = regexp.MustCompile(`(?i)^(?:nomor|no\.?|#)\s*(\d+)\s+(?:jadi|ubah\s+jadi|ganti\s+jadi|diganti)\s+(.+)$`)
+	reNomorHapus       = regexp.MustCompile(`(?i)^(?:(?:nomor|no\.?|#)\s*(\d+)\s+(?:hapus|dihapus|hapuskan|tidak\s+jadi|gak\s+jadi|ga\s+jadi|buang|dibuang|hilangkan|dihilangkan|batal|dibatalkan)|(?:hapus|dihapus|hapuskan|buang|dibuang|hilangkan)\s+(?:nomor|no\.?|#)\s*(\d+))$`)
+	reNomorJadi        = regexp.MustCompile(`(?i)^(?:nomor|no\.?|#)\s*(\d+)\s+(?:jadi|ubah\s+jadi|ganti\s+jadi|diganti(?:\s+jadi)?)\s+(.+)$`)
 	reNomorDirectReply = regexp.MustCompile(`(?i)^(?:nomor|no\.?|#)\s*(\d+)\s*[:\-]?\s+(.+)$`)
 )
 
@@ -1930,15 +1999,19 @@ func applyQuickFixToBatchItem(it *BatchActionItem, iss *BatchItemIssue, reply st
 }
 
 // TryHandleBatchDraftReply menangani balasan pengguna terhadap draf massal (kekurangan/ambiguitas).
-func TryHandleBatchDraftReply(ctx context.Context, uc UserContext, draft *BatchDraftPayload, trimmed string, ref ReferenceData) (AsistenResponse, bool) {
+func TryHandleBatchDraftReply(ctx context.Context, uc UserContext, draft *BatchDraftPayload, rawInput string, ref ReferenceData) (AsistenResponse, bool) {
 	if draft == nil {
 		return AsistenResponse{}, false
 	}
 	nowWIB := NowWIB()
-	if IsCancelPhrase(trimmed) {
+	trimmed := CleanCommandTranscript(rawInput)
+	if trimmed == "" {
+		return AsistenResponse{}, false
+	}
+	if !reNomorHapus.MatchString(trimmed) && IsCancelPhrase(trimmed) {
 		CancelActiveBatchDrafts(database.DB, uc.AdminID, uc.Kanal)
 		msg := "Draf massal dibatalkan. Tidak ada data yang disimpan."
-		CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiMassal, "dibatalkan", 0, msg)
+		CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiMassal, "dibatalkan", 0, msg)
 		return AsistenResponse{Status: "dibatalkan", Aksi: AksiMassal, Pesan: msg}, true
 	}
 
@@ -2058,20 +2131,24 @@ func TryHandleBatchDraftReply(ctx context.Context, uc UserContext, draft *BatchD
 	return FinalizeBatchItems(ctx, uc, items, draft.SesiTanggal, draft.ActiveKategori, ref, trimmed, ""), true
 }
 
-// TryHandleBatchPreviewCorrection menangani koreksi pada pratinjau massal aktif (Req 9):
-// - "nomor 2 jadi 12"
-// - "nomor 4 hapus"
-// - "tambah parkir 2 ribu" (bila deterministik atau lewat Gemini)
-// - "Toko B keju 9"
+// TryHandleBatchPreviewCorrection menangani koreksi pada pratinjau massal aktif (Req 9 & Perbaikan 6):
+// - "nomor 2 jadi 12" / "Nomor dua, jadi dua belas."
+// - "nomor 4 hapus" / "nomor empat, dihapus."
+// - "tambah parkir 2 ribu"
+// - "Toko B keju 9." / "Toko B kejunya jadi 9"
 // Setiap koreksi membatalkan pratinjau lama dan membentuk pratinjau baru.
-func TryHandleBatchPreviewCorrection(ctx context.Context, uc UserContext, bp *BatchPreviewPayload, trimmed string, ref ReferenceData) (AsistenResponse, bool) {
+func TryHandleBatchPreviewCorrection(ctx context.Context, uc UserContext, bp *BatchPreviewPayload, rawInput string, ref ReferenceData) (AsistenResponse, bool) {
 	if bp == nil {
 		return AsistenResponse{}, false
 	}
-	if IsCancelPhrase(trimmed) {
+	trimmed := CleanCommandTranscript(rawInput)
+	if trimmed == "" {
+		return AsistenResponse{}, false
+	}
+	if !reNomorHapus.MatchString(trimmed) && IsCancelPhrase(trimmed) {
 		CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
 		msg := "Pratinjau massal dibatalkan. Tidak ada data yang disimpan."
-		CatatLogAsisten(uc.AdminID, uc.Kanal, trimmed, AksiMassal, "dibatalkan", 0, msg)
+		CatatLogAsisten(uc.AdminID, uc.Kanal, rawInput, AksiMassal, "dibatalkan", 0, msg)
 		return AsistenResponse{Status: "dibatalkan", Aksi: AksiMassal, Pesan: msg}, true
 	}
 
@@ -2206,50 +2283,55 @@ func TryHandleBatchPreviewCorrection(ctx context.Context, uc UserContext, bp *Ba
 		}
 	}
 
-	// 4. "<Toko> <barang> <angka>" (mis. "Toko B keju 9")
-	if m := regexp.MustCompile(`(?i)^(.+?)\s+(\d+)(?:\s*(?:pcs|biji|buah|saja))?$`).FindStringSubmatch(trimmed); len(m) == 3 {
-		prefix := strings.TrimSpace(m[1])
-		qty, _ := strconv.Atoi(m[2])
-		if qty > 0 && !strings.HasPrefix(strings.ToLower(prefix), "nomor ") && !strings.HasPrefix(strings.ToLower(prefix), "tambah ") {
-			var matchedIdxs []int
-			var matchedBrg string
-			for i, it := range items {
-				if it.Aksi != "tulis_buat_nota" && it.Aksi != "tulis_ubah_nota" {
-					continue
+	// 4. "<Toko> <barang>[nya] [jadi] <angka>" (mis. "Toko B keju 9.", "Toko B kejunya jadi 9")
+	if !hasExplicitAddPhrase(trimmed) {
+		if m := regexp.MustCompile(`(?i)^(.+?)(?:\s+(?:jadi|ubah\s+jadi|ganti\s+jadi|diganti))?\s+(\d+)(?:\s*(?:pcs|biji|buah|saja|aja))?$`).FindStringSubmatch(trimmed); len(m) == 3 {
+			prefix := strings.TrimSpace(m[1])
+			qty, _ := strconv.Atoi(m[2])
+			if qty > 0 && !strings.HasPrefix(strings.ToLower(prefix), "nomor ") && !strings.HasPrefix(strings.ToLower(prefix), "no ") {
+				var matchedIdxs []int
+				var matchedBrg string
+				for i, it := range items {
+					if it.Aksi != "tulis_buat_nota" && it.Aksi != "tulis_ubah_nota" {
+						continue
+					}
+					tokoName := getParamString(it.Params, "toko")
+					if tokoName == "" {
+						continue
+					}
+					nPref := NormalizeText(prefix)
+					nToko := NormalizeText(tokoName)
+					if !strings.Contains(nPref, nToko) {
+						continue
+					}
+					remBrg := strings.TrimSpace(strings.Replace(nPref, nToko, "", 1))
+					// Bersihkan kata sambung dan akhiran kepemilikan "-nya" (mis. "kejunya" -> "keju")
+					remBrg = strings.TrimSpace(reTokoPossessive.ReplaceAllString(remBrg, "$1"))
+					remBrg = strings.TrimSpace(regexp.MustCompile(`(?i)\b(nota|barang|roti\s+yang|yang|untuk|ubah|ganti)\b`).ReplaceAllString(remBrg, ""))
+					remBrg = strings.Join(strings.Fields(remBrg), " ")
+					if remBrg == "" {
+						continue
+					}
+					if hasMatchingBarangInNota(&items[i], remBrg, ref) {
+						matchedIdxs = append(matchedIdxs, i)
+						matchedBrg = remBrg
+					}
 				}
-				tokoName := getParamString(it.Params, "toko")
-				if tokoName == "" {
-					continue
+				if len(matchedIdxs) == 1 {
+					if updateSingleItemQtyInNota(&items[matchedIdxs[0]], matchedBrg, qty, ref) {
+						return FinalizeBatchItems(ctx, uc, items, bp.SesiTanggal, bp.ActiveKategori, ref, rawInput, ""), true
+					}
+				} else if len(matchedIdxs) > 1 {
+					var nums []string
+					for _, idx := range matchedIdxs {
+						nums = append(nums, fmt.Sprintf("nomor %d", idx+1))
+					}
+					return AsistenResponse{
+						Status: "tanya_balik",
+						Aksi:   AksiMassal,
+						Pesan:  fmt.Sprintf("Ada beberapa catatan yang cocok (%s). Sebutkan nomor catatan yang ingin diubah.", strings.Join(nums, ", ")),
+					}, true
 				}
-				// Cek apakah prefix memuat nama toko ini
-				nPref := NormalizeText(prefix)
-				nToko := NormalizeText(tokoName)
-				if !strings.Contains(nPref, nToko) {
-					continue
-				}
-				remBrg := strings.TrimSpace(strings.Replace(nPref, nToko, "", 1))
-				if remBrg == "" {
-					continue
-				}
-				if hasMatchingBarangInNota(&items[i], remBrg, ref) {
-					matchedIdxs = append(matchedIdxs, i)
-					matchedBrg = remBrg
-				}
-			}
-			if len(matchedIdxs) == 1 {
-				if updateSingleItemQtyInNota(&items[matchedIdxs[0]], matchedBrg, qty, ref) {
-					return FinalizeBatchItems(ctx, uc, items, bp.SesiTanggal, bp.ActiveKategori, ref, trimmed, ""), true
-				}
-			} else if len(matchedIdxs) > 1 {
-				var nums []string
-				for _, idx := range matchedIdxs {
-					nums = append(nums, fmt.Sprintf("nomor %d", idx+1))
-				}
-				return AsistenResponse{
-					Status: "tanya_balik",
-					Aksi:   AksiMassal,
-					Pesan:  fmt.Sprintf("Ada beberapa catatan yang cocok (%s). Sebutkan nomor catatan yang ingin diubah.", strings.Join(nums, ", ")),
-				}, true
 			}
 		}
 	}
@@ -2518,4 +2600,227 @@ func inferCommonBatchDate(items []BatchActionItem) string {
 		}
 	}
 	return common
+}
+
+// detectIntraBatchDuplicateWarnings mendeteksi catatan mirip/ganda antar-item di dalam paket massal yang sama
+// (mis. dua nota baru untuk toko & tanggal yang sama, atau dua kas identik).
+func detectIntraBatchDuplicateWarnings(aksi string, params map[string]interface{}, prep WritePrepareResult, prevSteps []BatchExecStep) []string {
+	var warns []string
+	switch aksi {
+	case "tulis_buat_nota":
+		tgl := getParamString(params, "tanggal_kirim", "tanggal")
+		tokoID, _ := getParamInt(prep.Meta, "toko_id")
+		tokoName := getParamString(params, "toko")
+		for _, ps := range prevSteps {
+			if ps.Aksi != "tulis_buat_nota" {
+				continue
+			}
+			prevTokoID, _ := getParamInt(ps.Meta, "toko_id")
+			prevTgl := getParamString(ps.Params, "tanggal_kirim", "tanggal")
+			if tokoID > 0 && prevTokoID == tokoID && prevTgl == tgl {
+				warns = append(warns, fmt.Sprintf("sudah ada nota lain untuk %s di daftar ini (nomor %d) pada tanggal %s", tokoName, ps.Nomor, FormatTanggalIndo(tgl)))
+				break
+			}
+		}
+	case "tulis_catat_kas":
+		tgl := getParamString(params, "tanggal")
+		nom, _ := getParamFloat(params, "nominal", "jumlah")
+		ket := NormalizeText(getParamString(params, "keterangan"))
+		for _, ps := range prevSteps {
+			if ps.Aksi != "tulis_catat_kas" {
+				continue
+			}
+			pTgl := getParamString(ps.Params, "tanggal")
+			pNom, _ := getParamFloat(ps.Params, "nominal", "jumlah")
+			pKet := NormalizeText(getParamString(ps.Params, "keterangan"))
+			if pTgl == tgl && math.Abs(pNom-nom) < 1 && ket != "" && pKet == ket {
+				warns = append(warns, fmt.Sprintf("mirip dengan catatan kas nomor %d di daftar ini (%s, %s)", ps.Nomor, FormatTanggalIndo(tgl), FormatRupiah(nom)))
+				break
+			}
+		}
+	}
+	return warns
+}
+
+// handleBatchPreviewGeminiResult menegakkan Perbaikan 6 Aturan 2 di sisi kode Go (tidak hanya mengandalkan "lanjutan" dari Gemini):
+// - Catatan baru HANYA boleh ditambahkan bila pengguna jelas bilang "tambah"/"tambahkan"/"sekalian".
+// - Selain itu, bila cocok 1 item di pratinjau aktif (berdasarkan toko/nota/keterangan/bahan/pemesan/resep), UBAH item itu di tempat.
+// - Bila cocok >1 item atau tidak jelas (0 cocok), TANYAKAN ke pengguna tanpa menambahkan catatan baru atau menghapus seluruh daftar!
+func handleBatchPreviewGeminiResult(ctx context.Context, uc UserContext, bp *BatchPreviewPayload, intent *GeminiIntentResult, effectiveText, logInput string, ref ReferenceData) AsistenResponse {
+	cleaned := CleanCommandTranscript(effectiveText)
+
+	// Guard: "nomor 4 hapus" tidak boleh pernah membatalkan seluruh daftar walau Gemini mengembalikan batal_draf!
+	if reNomorHapus.MatchString(cleaned) {
+		if resp, handled := TryHandleBatchPreviewCorrection(ctx, uc, bp, cleaned, ref); handled {
+			resp.Transkrip = intent.Transkrip
+			return resp
+		}
+	}
+
+	// Kumpulkan sub-aksi dari hasil Gemini
+	var incoming []GeminiSubAction
+	if len(intent.DaftarAksi) > 0 {
+		incoming = intent.DaftarAksi
+	} else if intent.Aksi != "" && IsAllowedBatchAction(intent.Aksi) {
+		incoming = []GeminiSubAction{{Aksi: intent.Aksi, Params: intent.Params}}
+	}
+
+	items := make([]BatchActionItem, len(bp.Items))
+	for i, it := range bp.Items {
+		items[i] = BatchActionItem{
+			Aksi: it.Aksi, Params: cloneParams(it.Params), RawText: it.RawText,
+			AutoDate: it.AutoDate, ActiveKat: it.ActiveKat, ExplicitTgl: it.ExplicitTgl,
+		}
+	}
+
+	// KASUS A: Pengguna jelas menyebut "tambah" / "tambahkan" / "sekalian" -> boleh menambahkan catatan baru!
+	if hasExplicitAddPhrase(cleaned) && len(incoming) > 0 {
+		tglDef := bp.SesiTanggal
+		if tglDef == "" {
+			tglDef = inferCommonBatchDate(items)
+		}
+		for _, sub := range incoming {
+			if !IsAllowedBatchAction(sub.Aksi) {
+				return AsistenResponse{
+					Status:    "ditolak",
+					Aksi:      AksiMassal,
+					Transkrip: intent.Transkrip,
+					Pesan:     fmt.Sprintf("Aksi %s tidak dapat ditambahkan ke paket massal.", sub.Aksi),
+				}
+			}
+			items = append(items, BatchActionItem{
+				Aksi:      sub.Aksi,
+				Params:    cloneParams(sub.Params),
+				RawText:   effectiveText,
+				AutoDate:  tglDef,
+				ActiveKat: bp.ActiveKategori,
+			})
+		}
+		return FinalizeBatchItems(ctx, uc, items, tglDef, bp.ActiveKategori, ref, logInput, intent.Transkrip)
+	}
+
+	// KASUS B: BUKAN perintah "tambah" -> koreksi TIDAK BOLEH menjadi catatan baru!
+	if len(incoming) == 1 {
+		sub := incoming[0]
+		matchedIdxs := findMatchingBatchItemIndices(items, sub.Aksi, sub.Params, ref)
+		if len(matchedIdxs) == 1 {
+			idx := matchedIdxs[0]
+			items[idx] = mergeCorrectionIntoBatchItem(items[idx], sub.Params, ref)
+			tglDef := bp.SesiTanggal
+			if tglDef == "" {
+				tglDef = inferCommonBatchDate(items)
+			}
+			return FinalizeBatchItems(ctx, uc, items, tglDef, bp.ActiveKategori, ref, logInput, intent.Transkrip)
+		}
+		if len(matchedIdxs) > 1 {
+			var nums []string
+			for _, idx := range matchedIdxs {
+				nums = append(nums, fmt.Sprintf("nomor %d", idx+1))
+			}
+			return AsistenResponse{
+				Status:    "tanya_balik",
+				Aksi:      AksiMassal,
+				Transkrip: intent.Transkrip,
+				Pesan:     fmt.Sprintf("Ada beberapa catatan yang cocok di daftar (%s). Sebutkan nomor catatan yang ingin diubah (misalnya: 'nomor %d ...').", strings.Join(nums, ", "), matchedIdxs[0]+1),
+			}
+		}
+	}
+
+	return AsistenResponse{
+		Status:    "tanya_balik",
+		Aksi:      AksiMassal,
+		Transkrip: intent.Transkrip,
+		Pesan:     "Perubahan ini belum jelas untuk catatan nomor berapa. Sebutkan nomor catatan yang ingin diubah (misalnya 'nomor 2 jadi 12' atau 'nomor 4 hapus'), atau awali dengan kata 'tambah' jika ingin menambahkan catatan baru.",
+	}
+}
+
+func findMatchingBatchItemIndices(items []BatchActionItem, aksi string, params map[string]interface{}, ref ReferenceData) []int {
+	inNotaID, hasNotaID := getParamInt(params, "nota_id", "id")
+	inNoNota := strings.TrimSpace(getParamString(params, "no_nota"))
+	inToko := getParamString(params, "toko", "nama_toko")
+	inTokoID := normalizeTokoIdentity(inToko, ref)
+	inKet := NormalizeText(getParamString(params, "keterangan", "catatan"))
+	inPemesan := NormalizeText(getParamString(params, "nama_pemesan", "pemesan"))
+	inResep := normalizeResepIdentity(getParamString(params, "resep", "nama_resep"), ref)
+	inBahans := extractBahanSetFromParams(params, ref)
+
+	var matches []int
+	for i, it := range items {
+		// Cocokkan berdasarkan target entitas utama
+		if hasNotaID && inNotaID > 0 {
+			if oid, ok := getParamInt(it.Params, "nota_id", "id"); ok && oid == inNotaID {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if inNoNota != "" {
+			if ono := getParamString(it.Params, "no_nota"); ono != "" && strings.EqualFold(ono, inNoNota) {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if inTokoID != "" && (it.Aksi == "tulis_buat_nota" || it.Aksi == "tulis_ubah_nota" || it.Aksi == "tulis_buat_pesanan") {
+			oTokoID := normalizeTokoIdentity(getParamString(it.Params, "toko", "nama_toko"), ref)
+			if oTokoID != "" && oTokoID == inTokoID {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if inKet != "" && it.Aksi == "tulis_catat_kas" && aksi == "tulis_catat_kas" {
+			oKet := NormalizeText(getParamString(it.Params, "keterangan", "catatan"))
+			if oKet != "" && (oKet == inKet || strings.Contains(oKet, inKet) || strings.Contains(inKet, oKet)) {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if inPemesan != "" && (it.Aksi == "tulis_buat_pesanan" || it.Aksi == "tulis_ubah_pesanan") {
+			if NormalizeText(getParamString(it.Params, "nama_pemesan", "pemesan")) == inPemesan {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if inResep != "" && it.Aksi == "tulis_produksi_masak" {
+			if normalizeResepIdentity(getParamString(it.Params, "resep", "nama_resep"), ref) == inResep {
+				matches = append(matches, i)
+				continue
+			}
+		}
+		if len(inBahans) > 0 && it.Aksi == "tulis_catat_pembelian" {
+			oBahans := extractBahanSetFromParams(it.Params, ref)
+			for nb := range inBahans {
+				if oBahans[nb] {
+					matches = append(matches, i)
+					break
+				}
+			}
+		}
+	}
+	return matches
+}
+
+func mergeCorrectionIntoBatchItem(base BatchActionItem, inc map[string]interface{}, ref ReferenceData) BatchActionItem {
+	out := base
+	merged := cloneParams(base.Params)
+	if incItems, ok := inc["items"].([]interface{}); ok && len(incItems) > 0 {
+		if baseItems, ok2 := merged["items"].([]interface{}); ok2 && len(baseItems) > 0 {
+			merged["items"] = mergeItemSlices(base.Aksi, baseItems, incItems, ref)
+		} else {
+			merged["items"] = incItems
+		}
+	}
+	for k, v := range inc {
+		if k == "items" || v == nil {
+			continue
+		}
+		if s, ok := v.(string); ok && strings.TrimSpace(s) == "" {
+			continue
+		}
+		// Jangan menimpa tanggal_kirim nota lama atau tanggal eksisting bila koreksi tidak menyebut tanggal baru
+		if (k == "tanggal" || k == "tanggal_kirim") && getParamString(merged, k) != "" && getParamString(inc, k) == "" {
+			continue
+		}
+		merged[k] = v
+	}
+	out.Params = merged
+	return out
 }

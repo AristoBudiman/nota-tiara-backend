@@ -115,19 +115,30 @@ func HandleKonfirmasiMassal(ctx context.Context, db *gorm.DB, uc UserContext, pe
 			}
 		}
 
+		// Perbaikan 6 (Req 5): Catat semua ID yang sudah ada SEBELUM POST agar saat timeout kita HANYA
+		// menganggap tersimpan bila ditemukan ID BARU yang cocok (tidak tertipu data lama yang identik)!
+		var preIDs map[uint]bool
+		var preOK bool
+		if st.Method == http.MethodPost {
+			preIDs, preOK = snapshotExistingIDsBeforePOST(ctx, uc, st)
+		}
+
 		apiResp, err := CallInternalAPI(ctx, st.Method, st.Path, uc.Token, payloadObj)
 		stepOK := false
+		stepUncertain := false
 		failReason := ""
 		statusCode := 0
 
 		if err != nil {
 			if isTimeoutError(err) {
-				// Req 10: Kalau timeout, cek lewat GET dulu — JANGAN mengulang otomatis!
-				if verified := verifyStepAppliedViaGET(ctx, uc, st, payloadObj); verified {
+				// Req 10 & Perbaikan 6 Req 5: Kalau timeout, cek lewat GET dulu — JANGAN mengulang otomatis!
+				// Anggap tersimpan HANYA kalau ada ID BARU yang cocok (atau sidik PUT berubah).
+				if verifyStepAppliedAfterTimeout(ctx, uc, st, payloadObj, preIDs, preOK) {
 					stepOK = true
 					statusCode = 200
 				} else {
-					failReason = "waktu habis (timeout) dan data belum terkonfirmasi tersimpan lewat cek GET"
+					stepUncertain = true
+					failReason = "waktu habis (timeout) — status penyimpanan belum pasti karena belum ditemukan ID baru yang terkonfirmasi lewat pengecekan GET"
 					statusCode = 504
 				}
 			} else {
@@ -145,8 +156,12 @@ func HandleKonfirmasiMassal(ctx context.Context, db *gorm.DB, uc UserContext, pe
 
 		logTagInput := fmt.Sprintf("[%s] #%d %s", bp.BatchTag, st.Nomor, st.Ringkasan)
 		if !stepOK {
-			CatatLogAsisten(uc.AdminID, uc.Kanal, logTagInput, st.Aksi, "gagal", statusCode, failReason)
-			return buildPartialFailureResponse(ctx, db, uc, bp, savedSteps, i, failReason, now)
+			logStatus := "gagal"
+			if stepUncertain {
+				logStatus = "belum_pasti"
+			}
+			CatatLogAsisten(uc.AdminID, uc.Kanal, logTagInput, st.Aksi, logStatus, statusCode, failReason)
+			return buildPartialFailureResponse(ctx, db, uc, bp, savedSteps, i, failReason, stepUncertain, now)
 		}
 
 		CatatLogAsisten(uc.AdminID, uc.Kanal, logTagInput, st.Aksi, "disimpan", statusCode, fmt.Sprintf("[%s] tersimpan: %s", bp.BatchTag, st.Ringkasan))
@@ -186,32 +201,118 @@ func isTimeoutError(err error) bool {
 	return strings.Contains(l, "timeout") || strings.Contains(l, "deadline exceeded")
 }
 
-// verifyStepAppliedViaGET mengecek lewat GET apakah sebuah transaksi yang terkena timeout sebenarnya sudah tersimpan.
-func verifyStepAppliedViaGET(ctx context.Context, uc UserContext, st BatchExecStep, payloadObj interface{}) bool {
+// snapshotExistingIDsBeforePOST mencatat semua ID yang sudah ada di backend SEBELUM POST dijalankan (Perbaikan 6 Req 5).
+func snapshotExistingIDsBeforePOST(ctx context.Context, uc UserContext, st BatchExecStep) (map[uint]bool, bool) {
+	snapCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	ids := map[uint]bool{}
+	switch st.Aksi {
+	case "tulis_catat_kas":
+		_, list, err := fetchKasListInternal(snapCtx, uc)
+		if err != nil {
+			return nil, false
+		}
+		for _, k := range list {
+			ids[k.ID] = true
+		}
+		return ids, true
+	case "tulis_buat_nota":
+		list, err := fetchAllNotasInternal(snapCtx, uc)
+		if err != nil {
+			return nil, false
+		}
+		for _, n := range list {
+			ids[n.ID] = true
+		}
+		return ids, true
+	case "tulis_catat_pembelian":
+		list, err := fetchPembelianListInternal(snapCtx, uc, false, getParamString(st.Params, "tanggal"))
+		if err != nil {
+			return nil, false
+		}
+		for _, p := range list {
+			ids[p.ID] = true
+		}
+		return ids, true
+	case "tulis_buat_pesanan":
+		r, err := CallInternalAPI(snapCtx, http.MethodGet, "/api/pesanan/riwayat", uc.Token, nil)
+		if err != nil || r.StatusCode != 200 {
+			return nil, false
+		}
+		var list []struct{ ID uint `json:"ID"` }
+		if json.Unmarshal(r.Body, &list) != nil {
+			return nil, false
+		}
+		for _, x := range list {
+			ids[x.ID] = true
+		}
+		return ids, true
+	case "tulis_produksi_masak", "tulis_produksi_matang", "tulis_barang_rusak":
+		tgl := getParamString(st.Params, "tanggal")
+		path := "/api/produksi/masak?tanggal=" + tgl
+		if st.Aksi == "tulis_produksi_matang" {
+			path = "/api/produksi/matang?tanggal=" + tgl
+		} else if st.Aksi == "tulis_barang_rusak" {
+			path = "/api/inventory/rusak?tanggal=" + tgl
+		}
+		r, err := CallInternalAPI(snapCtx, http.MethodGet, path, uc.Token, nil)
+		if err != nil || r.StatusCode != 200 {
+			return nil, false
+		}
+		var list []struct{ ID uint `json:"ID"` }
+		if json.Unmarshal(r.Body, &list) != nil {
+			return nil, false
+		}
+		for _, x := range list {
+			ids[x.ID] = true
+		}
+		return ids, true
+	}
+	return nil, false
+}
+
+// verifyStepAppliedAfterTimeout mengecek lewat GET apakah transaksi yang timeout benar-benar sudah tersimpan.
+// Untuk POST: HANYA dianggap tersimpan bila preOK=true DAN ditemukan ID BARU (!preIDs[id]) yang cocok!
+// Data lama yang identik (ID sudah ada di preIDs) TIDAK pernah dianggap sebagai bukti tersimpan.
+func verifyStepAppliedAfterTimeout(ctx context.Context, uc UserContext, st BatchExecStep, payloadObj interface{}, preIDs map[uint]bool, preOK bool) bool {
 	checkCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 
 	bodyMap, _ := payloadObj.(map[string]interface{})
 	switch st.Aksi {
 	case "tulis_catat_kas":
-		if _, list, err := fetchKasListInternal(checkCtx, uc); err == nil && bodyMap != nil {
+		if !preOK || bodyMap == nil {
+			return false
+		}
+		if _, list, err := fetchKasListInternal(checkCtx, uc); err == nil {
 			tgl := fmt.Sprintf("%v", bodyMap["tanggal"])
 			ket := fmt.Sprintf("%v", bodyMap["keterangan"])
 			nom, _ := bodyMap["nominal"].(float64)
 			for _, k := range list {
+				if preIDs[k.ID] {
+					continue // ID lama sebelum POST — abaikan!
+				}
 				if strings.HasPrefix(k.Tanggal, tgl) && k.Keterangan == ket && k.Nominal == nom {
 					return true
 				}
 			}
 		}
 	case "tulis_buat_nota":
-		if list, err := fetchAllNotasInternal(checkCtx, uc); err == nil && bodyMap != nil {
+		if !preOK || bodyMap == nil {
+			return false
+		}
+		if list, err := fetchAllNotasInternal(checkCtx, uc); err == nil {
 			noNota := fmt.Sprintf("%v", bodyMap["no_nota"])
-			if noNota != "" {
-				for _, n := range list {
-					if strings.EqualFold(n.NoNota, noNota) {
-						return true
-					}
+			tokoID, _ := getParamInt(bodyMap, "toko_id")
+			tgl := fmt.Sprintf("%v", bodyMap["tanggal_kirim"])
+			for _, n := range list {
+				if preIDs[n.ID] {
+					continue // ID lama sebelum POST — abaikan!
+				}
+				if (noNota != "" && strings.EqualFold(n.NoNota, noNota)) ||
+					(tokoID > 0 && int(n.TokoID) == tokoID && strings.HasPrefix(n.TanggalKirim, tgl)) {
+					return true
 				}
 			}
 		}
@@ -225,11 +326,40 @@ func verifyStepAppliedViaGET(ctx context.Context, uc UserContext, st BatchExecSt
 			}
 		}
 	case "tulis_catat_pembelian":
-		if list, err := fetchPembelianListInternal(checkCtx, uc, false, getParamString(st.Params, "tanggal")); err == nil && bodyMap != nil {
+		if !preOK || bodyMap == nil {
+			return false
+		}
+		if list, err := fetchPembelianListInternal(checkCtx, uc, false, getParamString(st.Params, "tanggal")); err == nil {
 			ket := fmt.Sprintf("%v", bodyMap["keterangan"])
 			for _, p := range list {
-				if ket != "" && p.Keterangan == ket {
+				if preIDs[p.ID] {
+					continue // ID lama sebelum POST — abaikan!
+				}
+				if ket == "" || p.Keterangan == ket {
 					return true
+				}
+			}
+		}
+	case "tulis_buat_pesanan":
+		if !preOK || bodyMap == nil {
+			return false
+		}
+		if r, err := CallInternalAPI(checkCtx, http.MethodGet, "/api/pesanan/riwayat", uc.Token, nil); err == nil && r.StatusCode == 200 {
+			var list []struct {
+				ID          uint   `json:"ID"`
+				NoNota      string `json:"NoNota"`
+				NamaPemesan string `json:"NamaPemesan"`
+			}
+			if json.Unmarshal(r.Body, &list) == nil {
+				noNota := fmt.Sprintf("%v", bodyMap["no_nota"])
+				pemesan := fmt.Sprintf("%v", bodyMap["nama_pemesan"])
+				for _, x := range list {
+					if preIDs[x.ID] {
+						continue
+					}
+					if (noNota != "" && strings.EqualFold(x.NoNota, noNota)) || (pemesan != "" && strings.EqualFold(x.NamaPemesan, pemesan)) {
+						return true
+					}
 				}
 			}
 		}
@@ -238,7 +368,9 @@ func verifyStepAppliedViaGET(ctx context.Context, uc UserContext, st BatchExecSt
 }
 
 // buildPartialFailureResponse menyusun laporan berhenti-di-tengah + membuat pratinjau baru HANYA untuk sisa yang belum tersimpan.
-func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContext, bp BatchPreviewPayload, saved []BatchExecStep, failIdx int, failReason string, now time.Time) AsistenResponse {
+// Bila uncertain=true (timeout tanpa ID baru terkonfirmasi), secara tegas menyatakan "belum pasti", tidak menyebut catatan itu tersimpan,
+// dan meminta pengguna mengecek aplikasi terlebih dahulu sebelum menyimpan sisanya.
+func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContext, bp BatchPreviewPayload, saved []BatchExecStep, failIdx int, failReason string, uncertain bool, now time.Time) AsistenResponse {
 	failedStep := bp.Steps[failIdx]
 	remainingSteps := bp.Steps[failIdx:]
 
@@ -246,11 +378,17 @@ func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContex
 	for _, s := range saved {
 		savedNums = append(savedNums, fmt.Sprintf("%d", s.Nomor))
 	}
-	for _, u := range remainingSteps {
-		unsavedNums = append(unsavedNums, fmt.Sprintf("%d", u.Nomor))
+	if uncertain {
+		for _, u := range bp.Steps[failIdx+1:] {
+			unsavedNums = append(unsavedNums, fmt.Sprintf("%d", u.Nomor))
+		}
+	} else {
+		for _, u := range remainingSteps {
+			unsavedNums = append(unsavedNums, fmt.Sprintf("%d", u.Nomor))
+		}
 	}
 
-	// Kumpulkan item mentah HANYA untuk sisa yang belum tersimpan
+	// Kumpulkan item mentah HANYA untuk sisa yang belum terkonfirmasi tersimpan
 	var remItems []BatchActionItem
 	for _, u := range remainingSteps {
 		if u.ItemIndex >= 0 && u.ItemIndex < len(bp.Items) {
@@ -298,17 +436,34 @@ func buildPartialFailureResponse(ctx context.Context, db *gorm.DB, uc UserContex
 	newPendingID, _ := SaveBatchPreview(db, uc, remBP, now)
 
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("⚠️ Penyimpanan dihentikan pada catatan nomor %d (%s): %s\n", failedStep.Nomor, failedStep.Ringkasan, failReason))
-	if len(savedNums) > 0 {
-		b.WriteString(fmt.Sprintf("• Sudah tersimpan: nomor %s (%d catatan)\n", strings.Join(savedNums, ", "), len(savedNums)))
+	if uncertain {
+		b.WriteString(fmt.Sprintf("⚠️ Status catatan nomor %d (%s) BELUM PASTI karena terjadi timeout saat menyimpan (belum ditemukan ID baru yang terkonfirmasi).\n", failedStep.Nomor, failedStep.Ringkasan))
+		if len(savedNums) > 0 {
+			b.WriteString(fmt.Sprintf("• Sudah terkonfirmasi tersimpan: nomor %s (%d catatan)\n", strings.Join(savedNums, ", "), len(savedNums)))
+		} else {
+			b.WriteString("• Sudah terkonfirmasi tersimpan: belum ada (0 catatan)\n")
+		}
+		b.WriteString(fmt.Sprintf("• Belum pasti (perlu dicek dulu): nomor %d\n", failedStep.Nomor))
+		if len(unsavedNums) > 0 {
+			b.WriteString(fmt.Sprintf("• Belum diproses: nomor %s (%d catatan)\n", strings.Join(unsavedNums, ", "), len(unsavedNums)))
+		}
+		if hasSaldo {
+			b.WriteString(fmt.Sprintf("• Saldo Kas Saat Ini: %s\n", FormatRupiah(saldoNow)))
+		}
+		b.WriteString("\nMohon cek dulu di aplikasi apakah catatan nomor " + fmt.Sprintf("%d", failedStep.Nomor) + " sudah masuk atau belum sebelum menyimpan sisanya. Jika ternyata sudah masuk, ketik 'nomor 1 hapus' pada pratinjau sisa di bawah sebelum klik Simpan.\n\n" + remPreviewText)
 	} else {
-		b.WriteString("• Sudah tersimpan: belum ada (0 catatan)\n")
+		b.WriteString(fmt.Sprintf("⚠️ Penyimpanan dihentikan pada catatan nomor %d (%s): %s\n", failedStep.Nomor, failedStep.Ringkasan, failReason))
+		if len(savedNums) > 0 {
+			b.WriteString(fmt.Sprintf("• Sudah tersimpan: nomor %s (%d catatan)\n", strings.Join(savedNums, ", "), len(savedNums)))
+		} else {
+			b.WriteString("• Sudah tersimpan: belum ada (0 catatan)\n")
+		}
+		b.WriteString(fmt.Sprintf("• Belum tersimpan: nomor %s (%d catatan)\n", strings.Join(unsavedNums, ", "), len(unsavedNums)))
+		if hasSaldo {
+			b.WriteString(fmt.Sprintf("• Saldo Kas Saat Ini: %s\n", FormatRupiah(saldoNow)))
+		}
+		b.WriteString("\nPratinjau baru dibuat HANYA untuk sisa yang belum tersimpan:\n\n" + remPreviewText)
 	}
-	b.WriteString(fmt.Sprintf("• Belum tersimpan: nomor %s (%d catatan)\n", strings.Join(unsavedNums, ", "), len(unsavedNums)))
-	if hasSaldo {
-		b.WriteString(fmt.Sprintf("• Saldo Kas Saat Ini: %s\n", FormatRupiah(saldoNow)))
-	}
-	b.WriteString("\nPratinjau baru dibuat HANYA untuk sisa yang belum tersimpan:\n\n" + remPreviewText)
 
 	return AsistenResponse{
 		Status:    "dipratinjau",

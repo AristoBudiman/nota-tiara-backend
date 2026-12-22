@@ -150,11 +150,21 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		}
 	}
 
-	// Perbaikan 5: Cek sesi harian aktif (60 menit), draf massal (15 menit), dan pratinjau massal (15 menit)
+	// Perbaikan 5 & 6: Cek sesi harian aktif (60 menit), draf massal (15 menit), dan pratinjau massal (15 menit)
 	activeSesiRec, activeSesi := GetActiveSesi(database.DB, uc.AdminID, uc.Kanal, now)
+	sesiPrefixMsg := ""
 	if len(audioBytes) == 0 {
-		if resp, handled := handleSesiControlCommand(ctx, uc, trimmed, activeSesiRec, activeSesi, now); handled {
+		resp, handled, trailing, newRec, newSesi := handleSesiControlCommand(ctx, uc, trimmed, activeSesiRec, activeSesi, now)
+		if handled {
 			return resp
+		}
+		if trailing != "" && newSesi != nil {
+			// Pembuka sesi / ganti tanggal disertai catatan langsung -> teruskan trailing ke sesi aktif!
+			sesiPrefixMsg = resp.Pesan + "\n"
+			activeSesiRec = newRec
+			activeSesi = newSesi
+			trimmed = trailing
+			text = trailing
 		}
 	}
 
@@ -284,11 +294,25 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		effectiveText = strings.TrimSpace(intent.Transkrip)
 	}
 
-	// Perbaikan 5: kontrol sesi / draf massal / koreksi massal lewat suara (berdasarkan transkrip) atau intent sesi dari Gemini
+	// Perbaikan 5 & 6: kontrol sesi / draf massal / koreksi massal lewat suara (berdasarkan transkrip bersih) atau intent sesi dari Gemini
 	if len(audioBytes) > 0 && effectiveText != "" {
-		if resp, handled := handleSesiControlCommand(ctx, uc, effectiveText, activeSesiRec, activeSesi, now); handled {
+		resp, handled, trailing, newRec, newSesi := handleSesiControlCommand(ctx, uc, effectiveText, activeSesiRec, activeSesi, now)
+		if handled {
 			resp.Transkrip = intent.Transkrip
 			return resp
+		}
+		if trailing != "" && newSesi != nil {
+			sesiPrefixMsg = resp.Pesan + "\n"
+			activeSesiRec = newRec
+			activeSesi = newSesi
+			effectiveText = trailing
+			// Jika Gemini tidak menyertakan daftar_aksi untuk catatan trailing (misal mengembalikan aksi=sesi_mulai), parse trailing-nya!
+			if len(intent.DaftarAksi) == 0 && (intent.Aksi == "sesi_mulai" || intent.Aksi == "sesi_ganti_tanggal" || intent.Aksi == "") {
+				if subIntent, subErr := parser.ParseIntent(ctx, systemPrompt, trailing, nil, ""); subErr == nil && subIntent != nil {
+					subIntent.Transkrip = intent.Transkrip
+					intent = subIntent
+				}
+			}
 		}
 		if activeBatchDraft != nil {
 			if resp, handled := TryHandleBatchDraftReply(ctx, uc, activeBatchDraft, effectiveText, ref); handled {
@@ -312,31 +336,31 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		} else if effectiveText != "" {
 			cmd = effectiveText
 		}
-		if resp, handled := handleSesiControlCommand(ctx, uc, cmd, activeSesiRec, activeSesi, now); handled {
+		if resp, handled, _, _, _ := handleSesiControlCommand(ctx, uc, cmd, activeSesiRec, activeSesi, now); handled {
 			resp.Transkrip = intent.Transkrip
 			return resp
 		}
 	case "sesi_selesai":
-		if resp, handled := handleSesiControlCommand(ctx, uc, "selesai", activeSesiRec, activeSesi, now); handled {
+		if resp, handled, _, _, _ := handleSesiControlCommand(ctx, uc, "selesai", activeSesiRec, activeSesi, now); handled {
 			resp.Transkrip = intent.Transkrip
 			return resp
 		}
 	case "sesi_ganti_tanggal":
 		tglRaw := getParamString(intent.Params, "tanggal", "tanggal_kirim")
 		if tglRaw != "" {
-			if resp, handled := handleSesiControlCommand(ctx, uc, "ganti tanggal ke "+tglRaw, activeSesiRec, activeSesi, now); handled {
+			if resp, handled, _, _, _ := handleSesiControlCommand(ctx, uc, "ganti tanggal ke "+tglRaw, activeSesiRec, activeSesi, now); handled {
 				resp.Transkrip = intent.Transkrip
 				return resp
 			}
 		}
 	case "sesi_batal":
-		if resp, handled := handleSesiControlCommand(ctx, uc, "batal sesi", activeSesiRec, activeSesi, now); handled {
+		if resp, handled, _, _, _ := handleSesiControlCommand(ctx, uc, "batal sesi", activeSesiRec, activeSesi, now); handled {
 			resp.Transkrip = intent.Transkrip
 			return resp
 		}
 	}
 
-	// Perbaikan 5: Di dalam SESI HARIAN AKTIF (sudah punya tanggal)
+	// Perbaikan 5 & 6: Di dalam SESI HARIAN AKTIF (sudah punya tanggal)
 	if activeSesi != nil && !activeSesi.AwaitingTanggal {
 		// Pertanyaan baca tidak menutup sesi!
 		if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
@@ -347,13 +371,33 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, AksiSesiHarian, "dibatalkan", 0, msg)
 			return AsistenResponse{Status: "dibatalkan", Aksi: AksiSesiHarian, Transkrip: intent.Transkrip, Pesan: msg}
 		} else if intent.Aksi != "ditolak_kelompok_c" && intent.Aksi != "tidak_diizinkan" && intent.Aksi != "tanya_balik" && (len(intent.DaftarAksi) > 0 || intent.Aksi != "") {
-			return handleAppendToActiveSesi(uc, activeSesiRec, activeSesi, intent, effectiveText, logInput, ref, now)
+			resp := handleAppendToActiveSesi(uc, activeSesiRec, activeSesi, intent, effectiveText, logInput, ref, now)
+			if sesiPrefixMsg != "" {
+				resp.Pesan = sesiPrefixMsg + resp.Pesan
+			}
+			return resp
 		}
 	}
 
-	// Perbaikan 5: Input massal dalam satu pesan (di luar sesi) atau penambahan pada pratinjau massal aktif
+	// Perbaikan 6 (Req 2): Saat pratinjau massal aktif, koreksi TIDAK BOLEH menjadi catatan baru
+	// kecuali pengguna jelas menyebut "tambah"/"tambahkan"/"sekalian" (diperiksa di kode Go!).
+	if activeBatchPreview != nil {
+		// Pertanyaan baca tetap dijalankan tanpa menyentuh pratinjau massal
+		if aksiDef, ok := GetAction(intent.Aksi); ok && aksiDef.Jenis == "baca" && len(intent.DaftarAksi) == 0 {
+			// Lanjut ke alur baca di bawah
+		} else if intent.Aksi == "batal_draf" && !reNomorHapus.MatchString(CleanCommandTranscript(effectiveText)) {
+			CancelActivePreviews(database.DB, uc.AdminID, uc.Kanal)
+			msg := "Pratinjau massal dibatalkan. Tidak ada data yang disimpan."
+			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, AksiMassal, "dibatalkan", 0, msg)
+			return AsistenResponse{Status: "dibatalkan", Aksi: AksiMassal, Transkrip: intent.Transkrip, Pesan: msg}
+		} else if intent.Aksi != "ditolak_kelompok_c" && intent.Aksi != "tidak_diizinkan" {
+			return handleBatchPreviewGeminiResult(ctx, uc, activeBatchPreview, intent, effectiveText, logInput, ref)
+		}
+	}
+
+	// Perbaikan 5: Input massal dalam satu pesan (di luar sesi dan di luar pratinjau massal aktif)
 	if len(intent.DaftarAksi) > 0 {
-		if len(intent.DaftarAksi) == 1 && activeBatchPreview == nil {
+		if len(intent.DaftarAksi) == 1 {
 			only := intent.DaftarAksi[0]
 			semuaNota, _ := getParamBool(only.Params, "semua_nota", "lunas_semua", "semua")
 			if !(only.Aksi == "tulis_ubah_nota" && semuaNota) {
@@ -364,7 +408,7 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 			}
 		}
 		if len(intent.DaftarAksi) > 0 {
-			return handleStandaloneBatchInput(ctx, uc, activeBatchPreview, intent, effectiveText, logInput, ref)
+			return handleStandaloneBatchInput(ctx, uc, nil, intent, effectiveText, logInput, ref)
 		}
 	}
 
@@ -373,20 +417,6 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		if semuaNota, _ := getParamBool(intent.Params, "semua_nota", "lunas_semua", "semua"); semuaNota {
 			return FinalizeBatchItems(ctx, uc, []BatchActionItem{{Aksi: "tulis_ubah_nota", Params: cloneParams(intent.Params), RawText: effectiveText}}, "", "", ref, logInput, intent.Transkrip)
 		}
-	}
-
-	// Penambahan item baru via Gemini saat pratinjau massal aktif (mis. "tambah parkir 2 ribu" / "tambah nota Toko B ...")
-	if activeBatchPreview != nil && intent.Aksi != "" && IsAllowedBatchAction(intent.Aksi) &&
-		(intent.Lanjutan || strings.HasPrefix(strings.ToLower(effectiveText), "tambah")) {
-		newList := append([]BatchActionItem{}, activeBatchPreview.Items...)
-		newList = append(newList, BatchActionItem{
-			Aksi:      intent.Aksi,
-			Params:    cloneParams(intent.Params),
-			RawText:   effectiveText,
-			AutoDate:  activeBatchPreview.SesiTanggal,
-			ActiveKat: activeBatchPreview.ActiveKategori,
-		})
-		return FinalizeBatchItems(ctx, uc, newList, activeBatchPreview.SesiTanggal, activeBatchPreview.ActiveKategori, ref, logInput, intent.Transkrip)
 	}
 
 	// Perbaikan 3: jawaban suara untuk draf yang sedang menunggu pilihan ambigu (toko/barang/bahan/resep/pemesan/nota)

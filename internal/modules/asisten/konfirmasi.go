@@ -1328,7 +1328,7 @@ func mergeItemSlicesWithResult(aksi string, baseArr, incArr []interface{}, ref R
 var dateRegex = regexp.MustCompile(`\b(20\d{2}-\d{2}-\d{2})\b`)
 
 func IsCancelPhrase(text string) bool {
-	l := strings.ToLower(strings.TrimSpace(text))
+	l := strings.ToLower(CleanCommandTranscript(text))
 	switch l {
 	case "batal", "batalkan", "cancel", "gak jadi", "ga jadi", "tidak jadi", "ndak jadi", "urung":
 		return true
@@ -1368,7 +1368,7 @@ func lookupRefNameByID(field string, id uint, ref ReferenceData) string {
 
 // TryQuickMergeDraft menggabungkan jawaban cepat (tombol cepat / pilihan berbasis ID / pilihan item) ke draf aktif.
 func TryQuickMergeDraft(draft *DraftPayload, text string, ref ReferenceData) (map[string]interface{}, bool) {
-	t := strings.TrimSpace(text)
+	t := CleanCommandTranscript(text)
 	l := strings.ToLower(t)
 	if strings.Contains(l, "tanggal lain") {
 		return nil, false
