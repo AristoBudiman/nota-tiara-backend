@@ -283,8 +283,25 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 		return AsistenResponse{Status: "ditolak", Aksi: aksiDef.Nama, Transkrip: intent.Transkrip, Pesan: msg}
 	}
 
+	// SATU titik pusat normalisasi tanggal untuk SEMUA aksi baca & tulis,
+	// SEBELUM digabung dengan draf/pratinjau lama dan SEBELUM handler mana pun!
+	effectiveText := trimmed
+	if effectiveText == "" {
+		effectiveText = strings.TrimSpace(intent.Transkrip)
+	}
+	var oldCtxForDate map[string]interface{}
+	if intent.Lanjutan {
+		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
+			oldCtxForDate = activeDraft.Params
+		} else if activePreview != nil && activePreview.Aksi == aksiDef.Nama && activePreview.OriginalParams != nil {
+			oldCtxForDate = activePreview.OriginalParams
+		}
+	}
+	dateNorm := NormalizeActionDatesWithContext(aksiDef, intent.Params, effectiveText, NowWIB(), oldCtxForDate)
+	normParams := dateNorm.Params
+
 	if aksiDef.Jenis == "baca" && aksiDef.HandlerBaca != nil {
-		resp, statusCode := aksiDef.HandlerBaca(ctx, uc, intent.Params, ref)
+		resp, statusCode := aksiDef.HandlerBaca(ctx, uc, normParams, ref)
 		resp.Transkrip = intent.Transkrip
 		if resp.Aksi == "" {
 			resp.Aksi = aksiDef.Nama
@@ -294,7 +311,7 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 	}
 
 	if aksiDef.Jenis == "tulis" && aksiDef.PrepareTulis != nil {
-		params := cloneParams(intent.Params)
+		params := cloneParams(normParams)
 		var ctxParams map[string]interface{}
 		var matchingDraft *DraftPayload
 		if activeDraft != nil && activeDraft.Aksi == aksiDef.Nama {
@@ -304,10 +321,6 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 			ctxParams = activePreview.OriginalParams
 		}
 		if ctxParams != nil {
-			effectiveText := trimmed
-			if effectiveText == "" {
-				effectiveText = strings.TrimSpace(intent.Transkrip)
-			}
 			if shouldMerge, explicitTargetCorr := ShouldMergeWithContextForDraft(aksiDef.Nama, matchingDraft, ctxParams, params, intent, effectiveText, ref); shouldMerge {
 				mergeRes := MergeCorrectionWithResult(aksiDef.Nama, matchingDraft, ctxParams, params, effectiveText, ref, explicitTargetCorr)
 				if mergeRes.Ambiguous {
@@ -337,6 +350,14 @@ func HandleAsistenInput(ctx context.Context, uc UserContext, text string, audioB
 				// Permintaan baru: jangan bawa ID/no_nota target lama jika Gemini tidak sengaja menyalinnya dari konteks lama
 				stripConflictingOldIDs(aksiDef.Nama, ctxParams, params, ref)
 			}
+		}
+		// Perbaikan 4: jika aksi tulis hanya menyebut bulan (tanpa hari), simpan bulan di draf dan tanya "tanggal berapa di bulan ...?"
+		if dateNorm.MonthOnlyWrite {
+			delete(params, dateNorm.MonthOnlyField)
+			for _, cf := range dateNorm.ClearedFields {
+				delete(params, cf)
+			}
+			return executeMonthOnlyWriteDraft(uc, aksiDef, params, dateNorm, logInput, intent.Transkrip)
 		}
 		return executeWritePrepare(ctx, uc, aksiDef, params, ref, logInput, intent.Transkrip)
 	}
@@ -391,6 +412,27 @@ func handleDirectReadCallback(ctx context.Context, uc UserContext, cmd string) (
 	return resp, true
 }
 
+func executeMonthOnlyWriteDraft(uc UserContext, aksiDef AksiDef, params map[string]interface{}, dn DateNormalizeResult, logInput, transkrip string) AsistenResponse {
+	ym := fmt.Sprintf("%04d-%02d", dn.MonthOnlyYear, dn.MonthOnlyMonth)
+	msg := fmt.Sprintf("Tanggal berapa di bulan %s? (ketik angkanya saja, misalnya 20).", dn.MonthOnlyLabel)
+	prep := WritePrepareResult{
+		NeedsInput:        true,
+		Message:           msg,
+		DraftParams:       params,
+		MissingFields:     []string{dn.MonthOnlyField},
+		PendingMonthYear:  ym,
+		PendingMonthField: dn.MonthOnlyField,
+	}
+	SaveDraft(database.DB, uc, aksiDef.Nama, prep, params, time.Now())
+	CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "draf", 0, truncateStr(msg, 300))
+	return AsistenResponse{
+		Status:    "draf",
+		Aksi:      aksiDef.Nama,
+		Transkrip: transkrip,
+		Pesan:     msg,
+	}
+}
+
 func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, params map[string]interface{}, ref ReferenceData, logInput, transkrip string) AsistenResponse {
 	prep := aksiDef.PrepareTulis(ctx, uc, params, ref)
 	if prep.Rejected {
@@ -413,6 +455,8 @@ func executeWritePrepare(ctx context.Context, uc UserContext, aksiDef AksiDef, p
 		if prep.DraftParams != nil {
 			origParams = prep.DraftParams
 		}
+		// Perbaikan 4: peringatan terpusat dengan tahun bila tanggal > 60 hari dari hari ini
+		prep.PreviewText = AppendDistantDateWarning(prep.PreviewText, origParams, NowWIB())
 		pendingID, err := SavePendingPreview(database.DB, uc, aksiDef.Nama, prep, origParams, time.Now())
 		if err != nil {
 			CatatLogAsisten(uc.AdminID, uc.Kanal, logInput, aksiDef.Nama, "gagal", 500, err.Error())

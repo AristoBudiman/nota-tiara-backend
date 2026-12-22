@@ -50,6 +50,8 @@ type WritePrepareResult struct {
 	ChoiceField       string // misal "bahan", "barang", "bahan_hasil"
 	PendingItemPatch  map[string]interface{}
 	PendingItemRemove bool
+	PendingMonthYear  string // misal "2026-11" saat aksi tulis hanya menyebut bulan tanpa hari
+	PendingMonthField string // misal "tanggal_kirim", "tanggal", "tanggal_lunas", "bulan"
 
 	Method      string
 	Path        string
@@ -73,6 +75,8 @@ type DraftPayload struct {
 	ChoiceOptions     []TombolPilihan        `json:"choice_options,omitempty"`
 	PendingItemPatch  map[string]interface{} `json:"pending_item_patch,omitempty"`
 	PendingItemRemove bool                   `json:"pending_item_remove,omitempty"`
+	PendingMonthYear  string                 `json:"pending_month_year,omitempty"`
+	PendingMonthField string                 `json:"pending_month_field,omitempty"`
 }
 
 type PendingWritePayload struct {
@@ -239,6 +243,8 @@ func SaveDraft(db *gorm.DB, uc UserContext, aksi string, prep WritePrepareResult
 		ChoiceOptions:     prep.Tombol,
 		PendingItemPatch:  prep.PendingItemPatch,
 		PendingItemRemove: prep.PendingItemRemove,
+		PendingMonthYear:  prep.PendingMonthYear,
+		PendingMonthField: prep.PendingMonthField,
 	}
 	b, _ := json.Marshal(dp)
 	id := generateUUID()
@@ -1369,6 +1375,30 @@ func TryQuickMergeDraft(draft *DraftPayload, text string, ref ReferenceData) (ma
 	}
 
 	merged := cloneParams(draft.Params)
+
+	// Perbaikan 4: Jawaban hari saja (misal "20" atau "tanggal 20") untuk draf bulan-saja (PendingMonthYear="2026-11")
+	if draft.PendingMonthYear != "" {
+		if ymY, ymM, _, _, okYM := parseYMDLenient(draft.PendingMonthYear); okYM {
+			dayCand := strings.TrimSpace(t)
+			dayCand = strings.TrimSpace(regexp.MustCompile(`(?i)^(?:tanggal|tgl\.?)\s+`).ReplaceAllString(dayCand, ""))
+			if dayNum, err := strconv.Atoi(dayCand); err == nil && dayNum >= 1 && dayNum <= 31 {
+				if isValidCalendarDate(ymY, ymM, dayNum) {
+					fullDate := formatYMD(ymY, ymM, dayNum)
+					field := draft.PendingMonthField
+					if field == "" {
+						field = "tanggal"
+					}
+					merged[field] = fullDate
+					if field == "tanggal_kirim" {
+						merged["tanggal"] = fullDate
+					} else if field == "tanggal" {
+						merged["tanggal_kirim"] = fullDate
+					}
+					return merged, true
+				}
+			}
+		}
+	}
 
 	// Perbaikan 3: Pilihan item koreksi ambigu (misal "keju 10 saja" saat ada 2 barang keju): "koreksi_item:<idx>"
 	if strings.HasPrefix(t, "koreksi_item:") {

@@ -1,7 +1,6 @@
 package asisten
 
 import (
-	"backend/internal/shared"
 	"fmt"
 	"math"
 	"sort"
@@ -92,15 +91,15 @@ func FormatTanggalIndo(tglStr string) string {
 }
 
 func TodayWIB() string {
-	return shared.Wib().Format("2006-01-02")
+	return NowWIB().Format("2006-01-02")
 }
 
 func YesterdayWIB() string {
-	return shared.Wib().AddDate(0, 0, -1).Format("2006-01-02")
+	return NowWIB().AddDate(0, 0, -1).Format("2006-01-02")
 }
 
 func StartOfMonthWIB() string {
-	now := shared.Wib()
+	now := NowWIB()
 	return fmt.Sprintf("%04d-%02d-01", now.Year(), now.Month())
 }
 

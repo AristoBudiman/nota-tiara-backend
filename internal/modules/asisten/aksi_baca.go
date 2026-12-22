@@ -181,17 +181,33 @@ func handleBacaNotas(ctx context.Context, uc UserContext, params map[string]inte
 		totalNominal += n.TotalBayar
 	}
 
+	periode := FormatPeriodeIndo(startDate, endDate)
+
 	if len(filtered) == 0 {
-		ket := "Tidak ditemukan nota"
+		var filterParts []string
 		if matchedTokoName != "" {
-			ket += " untuk " + matchedTokoName
+			filterParts = append(filterParts, matchedTokoName)
 		} else if tokoFilter != "" {
-			ket += " untuk '" + tokoFilter + "'"
+			filterParts = append(filterParts, "'"+tokoFilter+"'")
 		}
 		if hasLunas && !lunasVal {
-			ket += " yang belum lunas"
+			filterParts = append(filterParts, "belum lunas")
 		} else if hasLunas && lunasVal {
-			ket += " yang sudah lunas"
+			filterParts = append(filterParts, "lunas")
+		}
+		if statusFilter != "" {
+			filterParts = append(filterParts, statusFilter)
+		}
+		if periode != "" {
+			msg := fmt.Sprintf("Tidak ada data untuk %s", periode)
+			if len(filterParts) > 0 {
+				msg += " (" + strings.Join(filterParts, ", ") + ")"
+			}
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_notas", Pesan: msg + "."}, 200
+		}
+		ket := "Tidak ada data nota"
+		if len(filterParts) > 0 {
+			ket += " untuk " + strings.Join(filterParts, ", ")
 		}
 		return AsistenResponse{Status: "dibaca", Aksi: "baca_notas", Pesan: ket + "."}, 200
 	}
@@ -201,10 +217,13 @@ func handleBacaNotas(ctx context.Context, uc UserContext, params map[string]inte
 	if matchedTokoName != "" {
 		judul += " untuk " + matchedTokoName
 	}
+	if periode != "" {
+		judul += " (" + periode + ")"
+	}
 	if hasLunas && !lunasVal {
-		judul += " (belum lunas)"
+		judul += " [belum lunas]"
 	} else if hasLunas && lunasVal {
-		judul += " (lunas)"
+		judul += " [lunas]"
 	}
 	b.WriteString(judul + fmt.Sprintf(" — Total: %s\n", FormatRupiah(totalNominal)))
 
@@ -265,6 +284,9 @@ func handleBacaDetailNota(ctx context.Context, uc UserContext, params map[string
 			}
 		}
 		if notaID <= 0 {
+			if tgl != "" {
+				return AsistenResponse{Status: "dibaca", Aksi: "baca_detail_nota", Pesan: fmt.Sprintf("Tidak ada data untuk %s (nota yang dimaksud tidak ditemukan).", FormatTanggalIndo(tgl))}, 200
+			}
 			return AsistenResponse{Status: "dibaca", Aksi: "baca_detail_nota", Pesan: "Nota yang dimaksud tidak ditemukan. Sebutkan nomor nota atau nama toko beserta tanggalnya."}, 200
 		}
 	}
@@ -365,7 +387,7 @@ func handleBacaCatatanBesar(ctx context.Context, uc UserContext, params map[stri
 	}
 
 	if activeRows == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_catatan_besar", Pesan: fmt.Sprintf("Tidak ada data kirim/retur di Catatan Besar untuk tanggal %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_catatan_besar", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Catatan Besar).", FormatTanggalIndo(tgl))}, 200
 	}
 
 	var b strings.Builder
@@ -416,8 +438,13 @@ func handleBacaRangkuman(ctx context.Context, uc UserContext, params map[string]
 	}
 	_ = json.Unmarshal(resp.Body, &data)
 
+	periode := FormatPeriodeIndo(start, end)
+	if data.Kirim == 0 && data.Retur == 0 && data.Diskon == 0 && data.Pendapatan == 0 {
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_rangkuman", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Rangkuman Penjualan).", periode)}, 200
+	}
+
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Rangkuman Penjualan (%s s/d %s):\n", FormatTanggalIndo(start), FormatTanggalIndo(end)))
+	b.WriteString(fmt.Sprintf("Rangkuman Penjualan (%s):\n", periode))
 	b.WriteString(fmt.Sprintf("• Total Kirim: %s\n• Total Retur: %s (%.1f%%)\n• Diskon/Voucher: %s\n• Pendapatan Bersih: %s",
 		FormatRupiah(data.Kirim), FormatRupiah(data.Retur), data.Persentase, FormatRupiah(data.Diskon), FormatRupiah(data.Pendapatan)))
 
@@ -481,11 +508,12 @@ func handleBacaRangkumanPerToko(ctx context.Context, uc UserContext, params map[
 		Persentase float64 `json:"persentase"`
 	}
 	_ = json.Unmarshal(resp.Body, &rows)
+	periode := FormatPeriodeIndo(start, end)
 	if len(rows) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_rangkuman_per_toko", Pesan: fmt.Sprintf("Belum ada data penjualan untuk %s pada periode %s s/d %s.", hit.NamaToko, FormatTanggalIndo(start), FormatTanggalIndo(end))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_rangkuman_per_toko", Pesan: fmt.Sprintf("Tidak ada data untuk %s (%s).", periode, hit.NamaToko)}, 200
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Rangkuman %s (%s s/d %s):\n", hit.NamaToko, FormatTanggalIndo(start), FormatTanggalIndo(end)))
+	b.WriteString(fmt.Sprintf("Rangkuman %s (%s):\n", hit.NamaToko, periode))
 	for _, r := range rows {
 		b.WriteString(fmt.Sprintf("• %s: kirim %s, retur %s, laku %s (retur %.1f%%)\n",
 			r.NamaBarang, FormatAngka(r.QtyKirim), FormatAngka(r.QtyRetur), FormatAngka(r.QtyLaku), r.Persentase))
@@ -573,7 +601,7 @@ func handleBacaPesananCatatan(ctx context.Context, uc UserContext, params map[st
 	}
 	_ = json.Unmarshal(resp.Body, &rows)
 	if len(rows) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_catatan", Pesan: fmt.Sprintf("Tidak ada catatan pesanan untuk tanggal %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_catatan", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Catatan Pesanan).", FormatTanggalIndo(tgl))}, 200
 	}
 	var b strings.Builder
 	total := 0.0
@@ -593,6 +621,9 @@ func handleBacaPesananCatatan(ctx context.Context, uc UserContext, params map[st
 func handleBacaPesananRiwayat(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start_date", "start")
 	end := getParamString(params, "end_date", "end")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/pesanan/riwayat"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start_date=%s&end_date=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -637,13 +668,21 @@ func handleBacaPesananRiwayat(ctx context.Context, uc UserContext, params map[st
 				p.NoNota, p.NamaPemesan, p.NamaTokoSnapshot, FormatTanggalIndo(p.TanggalKirim), FormatRupiah(p.TotalBayar), p.Status, st))
 		}
 	}
+	periode := FormatPeriodeIndo(start, end)
 	if len(filtered) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_riwayat", Pesan: "Tidak ditemukan riwayat pesanan sesuai filter tersebut."}, 200
+		if periode != "" {
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_riwayat", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Riwayat Pesanan).", periode)}, 200
+		}
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_riwayat", Pesan: "Tidak ada data riwayat pesanan sesuai filter tersebut."}, 200
+	}
+	header := fmt.Sprintf("Riwayat Pesanan (Total: %s):", FormatRupiah(total))
+	if periode != "" {
+		header = fmt.Sprintf("Riwayat Pesanan (%s — Total: %s):", periode, FormatRupiah(total))
 	}
 	return AsistenResponse{
 		Status: "dibaca",
 		Aksi:   "baca_pesanan_riwayat",
-		Pesan:  fmt.Sprintf("Riwayat Pesanan (Total: %s):\n%s", FormatRupiah(total), strings.Join(filtered, "\n")),
+		Pesan:  header + "\n" + strings.Join(filtered, "\n"),
 	}, 200
 }
 
@@ -670,8 +709,12 @@ func handleBacaPesananRangkuman(ctx context.Context, uc UserContext, params map[
 		TotalDiskon     float64 `json:"total_diskon"`
 	}
 	_ = json.Unmarshal(resp.Body, &data)
-	msg := fmt.Sprintf("Rangkuman Pesanan (%s s/d %s):\n• Jumlah Pesanan: %d\n• Total Pendapatan: %s\n• Total Diskon/Voucher: %s",
-		FormatTanggalIndo(start), FormatTanggalIndo(end), data.TotalPesanan, FormatRupiah(data.TotalPendapatan), FormatRupiah(data.TotalDiskon))
+	periode := FormatPeriodeIndo(start, end)
+	if data.TotalPesanan == 0 && data.TotalPendapatan == 0 && data.TotalDiskon == 0 {
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_rangkuman", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Rangkuman Pesanan).", periode)}, 200
+	}
+	msg := fmt.Sprintf("Rangkuman Pesanan (%s):\n• Jumlah Pesanan: %d\n• Total Pendapatan: %s\n• Total Diskon/Voucher: %s",
+		periode, data.TotalPesanan, FormatRupiah(data.TotalPendapatan), FormatRupiah(data.TotalDiskon))
 	return AsistenResponse{Status: "dibaca", Aksi: "baca_pesanan_rangkuman", Pesan: msg}, 200
 }
 
@@ -746,6 +789,9 @@ func handleBacaPesananDetail(ctx context.Context, uc UserContext, params map[str
 func handleBacaKas(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start_date", "start")
 	end := getParamString(params, "end_date", "end")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/kas"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start_date=%s&end_date=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -798,11 +844,18 @@ func handleBacaKas(ctx context.Context, uc UserContext, params map[string]interf
 		}
 	}
 
+	periode := FormatPeriodeIndo(start, end)
+	if periode != "" && len(lines) == 0 {
+		msg := fmt.Sprintf("Tidak ada data untuk %s (Mutasi Kas).\nSaldo Kas Saat Ini: %s (per %s)",
+			periode, FormatRupiah(data.SaldoSaatIni), FormatTanggalIndo(TodayWIB()))
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_kas", Pesan: msg}, 200
+	}
+
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Saldo Kas Saat Ini: %s", FormatRupiah(data.SaldoSaatIni)))
-	if start != "" && end != "" {
-		b.WriteString(fmt.Sprintf("\nPeriode %s s/d %s: Masuk %s | Keluar %s",
-			FormatTanggalIndo(start), FormatTanggalIndo(end), FormatRupiah(sumMasuk), FormatRupiah(sumKeluar)))
+	b.WriteString(fmt.Sprintf("Saldo Kas Saat Ini: %s (per %s)", FormatRupiah(data.SaldoSaatIni), FormatTanggalIndo(TodayWIB())))
+	if periode != "" {
+		b.WriteString(fmt.Sprintf("\nPeriode %s: Masuk %s | Keluar %s",
+			periode, FormatRupiah(sumMasuk), FormatRupiah(sumKeluar)))
 	}
 	if len(lines) > 0 {
 		b.WriteString("\n\nTransaksi terbaru:\n" + strings.Join(lines, "\n"))
@@ -813,6 +866,50 @@ func handleBacaKas(ctx context.Context, uc UserContext, params map[string]interf
 func handleBacaAsetLive(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	date := getParamString(params, "date", "tanggal")
 	start := getParamString(params, "start_date", "start")
+	end := getParamString(params, "end_date", "end")
+	if date == "" && end != "" {
+		date = end
+	}
+	today := TodayWIB()
+	effectiveDate := date
+	if effectiveDate == "" {
+		effectiveDate = today
+	}
+
+	// Kondisi keuangan bulan lampau (ekuitas/aset bersih) diambil dari riwayat tutup buku terlebih dahulu.
+	isPastMonth := len(effectiveDate) >= 7 && len(today) >= 7 && effectiveDate[:7] < today[:7]
+	if isPastMonth {
+		if ty, tm, _, _, ok := parseYMDLenient(effectiveDate); ok {
+			mStart := formatYMD(ty, tm, 1)
+			mEnd := formatYMD(ty, tm, daysInMonth(ty, tm))
+			riwPath := fmt.Sprintf("/api/aset/riwayat?start_date=%s&end_date=%s", url.QueryEscape(mStart), url.QueryEscape(mEnd))
+			riwResp, err := CallInternalAPI(ctx, http.MethodGet, riwPath, uc.Token, nil)
+			if err == nil && riwResp.StatusCode == 200 {
+				var snaps []struct {
+					Bulan           string  `json:"bulan"`
+					TotalKas        float64 `json:"total_kas"`
+					TotalPiutang    float64 `json:"total_piutang"`
+					TotalPersediaan float64 `json:"total_persediaan"`
+					TotalHutang     float64 `json:"total_hutang"`
+					AsetBersih      float64 `json:"aset_bersih"`
+				}
+				_ = json.Unmarshal(riwResp.Body, &snaps)
+				if len(snaps) > 0 {
+					s := snaps[0]
+					periodeLabel := fmt.Sprintf("%s %d", namaBulanPenuh[tm], ty)
+					msg := fmt.Sprintf("Kondisi Keuangan / Ekuitas %s (riwayat tutup buku per %s):\n• Kas: %s\n• Piutang: %s\n• Persediaan: %s\n• Hutang: %s\n• Ekuitas / Aset Bersih: %s",
+						periodeLabel, FormatTanggalIndo(s.Bulan),
+						FormatRupiah(s.TotalKas),
+						FormatRupiah(s.TotalPiutang),
+						FormatRupiah(s.TotalPersediaan),
+						FormatRupiah(s.TotalHutang),
+						FormatRupiah(s.AsetBersih))
+					return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_live", Pesan: msg}, 200
+				}
+			}
+		}
+	}
+
 	q := ""
 	var qp []string
 	if date != "" {
@@ -845,19 +942,38 @@ func handleBacaAsetLive(ctx context.Context, uc UserContext, params map[string]i
 		} `json:"live"`
 	}
 	_ = json.Unmarshal(resp.Body, &data)
-	msg := fmt.Sprintf("Analisis Aset Live (per %s):\n• Kas: %s\n• Piutang: %s (Reguler %s, Pesanan %s)\n• Persediaan: %s\n• Hutang: %s\n• Prive Bulan Ini: %s\n• Aset Bersih: %s",
-		FormatTanggalIndo(data.TanggalAnalisis),
+	tglAnalisis := normalizeDateOnly(data.TanggalAnalisis)
+	if tglAnalisis == "" {
+		tglAnalisis = effectiveDate
+	}
+	periodeStr := fmt.Sprintf("per %s", FormatTanggalIndo(tglAnalisis))
+	if start != "" && date != "" && start != date {
+		periodeStr = FormatPeriodeIndo(start, date)
+	}
+	msg := fmt.Sprintf("Analisis Aset / Ekuitas Live (%s):\n• Kas: %s\n• Piutang: %s (Reguler %s, Pesanan %s)\n• Persediaan: %s\n• Hutang: %s\n• Prive Periode Ini: %s\n• Ekuitas / Aset Bersih: %s",
+		periodeStr,
 		FormatRupiah(data.Live.TotalKas),
 		FormatRupiah(data.Live.TotalPiutang), FormatRupiah(data.Live.PiutangReguler), FormatRupiah(data.Live.PiutangPesanan),
 		FormatRupiah(data.Live.TotalPersediaan),
 		FormatRupiah(data.Live.TotalHutang),
 		FormatRupiah(data.PriveBulanIni),
 		FormatRupiah(data.Live.AsetBersih))
+	if tglAnalisis < today {
+		if isPastMonth {
+			msg += "\n\nCatatan: Tidak ada data tutup buku untuk periode ini sehingga ditampilkan perhitungan live; nilai persediaan dihitung dari stok sekarang."
+		} else {
+			msg += "\n\nCatatan: Karena memakai data live untuk tanggal lampau, nilai persediaan dihitung dari stok sekarang."
+		}
+	}
 	return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_live", Pesan: msg}, 200
 }
 
 func handleBacaAsetRincian(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	date := getParamString(params, "date", "tanggal")
+	effectiveDate := date
+	if effectiveDate == "" {
+		effectiveDate = TodayWIB()
+	}
 	q := ""
 	if date != "" {
 		q = "?date=" + url.QueryEscape(date)
@@ -881,6 +997,10 @@ func handleBacaAsetRincian(ctx context.Context, uc UserContext, params map[strin
 		} `json:"hutang"`
 	}
 	_ = json.Unmarshal(resp.Body, &data)
+	tglLabel := FormatTanggalIndo(effectiveDate)
+	if len(data.Piutang) == 0 && len(data.Hutang) == 0 {
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_rincian", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Rincian Piutang & Hutang).", tglLabel)}, 200
+	}
 	sumP, sumH := 0.0, 0.0
 	for _, p := range data.Piutang {
 		sumP += p.Nominal
@@ -889,8 +1009,8 @@ func handleBacaAsetRincian(ctx context.Context, uc UserContext, params map[strin
 		sumH += h.Nominal
 	}
 	var b strings.Builder
-	b.WriteString(fmt.Sprintf("Rincian Piutang & Hutang:\n• Piutang: %d item — Total %s\n• Hutang: %d item — Total %s",
-		len(data.Piutang), FormatRupiah(sumP), len(data.Hutang), FormatRupiah(sumH)))
+	b.WriteString(fmt.Sprintf("Rincian Piutang & Hutang (per %s):\n• Piutang: %d item — Total %s\n• Hutang: %d item — Total %s",
+		tglLabel, len(data.Piutang), FormatRupiah(sumP), len(data.Hutang), FormatRupiah(sumH)))
 	if len(data.Hutang) > 0 {
 		b.WriteString("\n\nDaftar Hutang:")
 		for i, h := range data.Hutang {
@@ -931,14 +1051,21 @@ func handleBacaAsetRincianKas(ctx context.Context, uc UserContext, params map[st
 		} `json:"mutasi"`
 	}
 	_ = json.Unmarshal(resp.Body, &data)
-	msg := fmt.Sprintf("Rincian Mutasi Kas (%s s/d %s):\n• Saldo Awal: %s\n• Saldo Akhir: %s\n• Jumlah Mutasi: %d transaksi",
-		FormatTanggalIndo(start), FormatTanggalIndo(end), FormatRupiah(data.SaldoAwal), FormatRupiah(data.SaldoAkhir), len(data.Mutasi))
+	periode := FormatPeriodeIndo(start, end)
+	if len(data.Mutasi) == 0 && data.SaldoAwal == 0 && data.SaldoAkhir == 0 {
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_rincian_kas", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Rincian Mutasi Kas).", periode)}, 200
+	}
+	msg := fmt.Sprintf("Rincian Mutasi Kas (%s):\n• Saldo Awal: %s\n• Saldo Akhir: %s\n• Jumlah Mutasi: %d transaksi",
+		periode, FormatRupiah(data.SaldoAwal), FormatRupiah(data.SaldoAkhir), len(data.Mutasi))
 	return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_rincian_kas", Pesan: msg}, 200
 }
 
 func handleBacaAsetRiwayat(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start_date", "start")
 	end := getParamString(params, "end_date", "end")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/aset/riwayat"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start_date=%s&end_date=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -956,13 +1083,21 @@ func handleBacaAsetRiwayat(ctx context.Context, uc UserContext, params map[strin
 		TotalKas   float64 `json:"total_kas"`
 	}
 	_ = json.Unmarshal(resp.Body, &list)
+	periode := FormatPeriodeIndo(start, end)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_riwayat", Pesan: "Belum ada riwayat snapshot aset."}, 200
+		if periode != "" {
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_riwayat", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Riwayat Tutup Buku Aset).", periode)}, 200
+		}
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_riwayat", Pesan: "Tidak ada data riwayat tutup buku aset."}, 200
 	}
 	var b strings.Builder
-	b.WriteString("Riwayat Snapshot Aset:\n")
+	if periode != "" {
+		b.WriteString(fmt.Sprintf("Riwayat Tutup Buku Aset (%s):\n", periode))
+	} else {
+		b.WriteString("Riwayat Tutup Buku Aset:\n")
+	}
 	for _, r := range list {
-		b.WriteString(fmt.Sprintf("• %s: Aset Bersih %s (Kas %s)\n", FormatTanggalIndo(r.Bulan), FormatRupiah(r.AsetBersih), FormatRupiah(r.TotalKas)))
+		b.WriteString(fmt.Sprintf("• %s: Ekuitas/Aset Bersih %s (Kas %s)\n", FormatTanggalIndo(r.Bulan), FormatRupiah(r.AsetBersih), FormatRupiah(r.TotalKas)))
 	}
 	return AsistenResponse{Status: "dibaca", Aksi: "baca_aset_riwayat", Pesan: strings.TrimSpace(b.String())}, 200
 }
@@ -1030,6 +1165,9 @@ func handleBacaBahan(ctx context.Context, uc UserContext, params map[string]inte
 func handleBacaPembelian(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start", "start_date")
 	end := getParamString(params, "end", "end_date")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/pembelian"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start=%s&end=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -1065,13 +1203,21 @@ func handleBacaPembelian(ctx context.Context, uc UserContext, params map[string]
 			lines = append(lines, fmt.Sprintf("• #%d [%s] %s — %s (%s)", p.ID, FormatTanggalIndo(p.Tanggal), FormatRupiah(p.TotalBiaya), p.Keterangan, st))
 		}
 	}
+	periode := FormatPeriodeIndo(start, end)
 	if len(lines) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_pembelian", Pesan: "Tidak ditemukan catatan pembelian bahan sesuai filter."}, 200
+		if periode != "" {
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_pembelian", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Pembelian Bahan).", periode)}, 200
+		}
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_pembelian", Pesan: "Tidak ada data pembelian bahan sesuai filter."}, 200
+	}
+	header := fmt.Sprintf("Riwayat Pembelian Bahan (Total: %s):", FormatRupiah(total))
+	if periode != "" {
+		header = fmt.Sprintf("Riwayat Pembelian Bahan (%s — Total: %s):", periode, FormatRupiah(total))
 	}
 	return AsistenResponse{
 		Status: "dibaca",
 		Aksi:   "baca_pembelian",
-		Pesan:  fmt.Sprintf("Riwayat Pembelian Bahan (Total: %s):\n%s", FormatRupiah(total), strings.Join(lines, "\n")),
+		Pesan:  header + "\n" + strings.Join(lines, "\n"),
 	}, 200
 }
 
@@ -1146,7 +1292,7 @@ func handleBacaProduksiMasak(ctx context.Context, uc UserContext, params map[str
 	}
 	_ = json.Unmarshal(resp.Body, &list)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_produksi_masak", Pesan: fmt.Sprintf("Belum ada catatan produksi masak pada %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_produksi_masak", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Produksi Masak).", FormatTanggalIndo(tgl))}, 200
 	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Produksi Masak %s:\n", FormatTanggalIndo(tgl)))
@@ -1177,7 +1323,7 @@ func handleBacaProduksiMatang(ctx context.Context, uc UserContext, params map[st
 	}
 	_ = json.Unmarshal(resp.Body, &list)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_produksi_matang", Pesan: fmt.Sprintf("Belum ada catatan produksi matang pada %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_produksi_matang", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Produksi Matang).", FormatTanggalIndo(tgl))}, 200
 	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Produksi Matang %s:\n", FormatTanggalIndo(tgl)))
@@ -1209,7 +1355,7 @@ func handleBacaBarangRusak(ctx context.Context, uc UserContext, params map[strin
 	}
 	_ = json.Unmarshal(resp.Body, &list)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_barang_rusak", Pesan: fmt.Sprintf("Tidak ada catatan barang rusak pada %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_barang_rusak", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Barang Rusak/Afkir).", FormatTanggalIndo(tgl))}, 200
 	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Barang Rusak/Afkir %s:\n", FormatTanggalIndo(tgl)))
@@ -1222,6 +1368,9 @@ func handleBacaBarangRusak(ctx context.Context, uc UserContext, params map[strin
 func handleBacaPecahBarang(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start_date", "start")
 	end := getParamString(params, "end_date", "end")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/inventory/pecah-barang"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start_date=%s&end_date=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -1244,11 +1393,19 @@ func handleBacaPecahBarang(ctx context.Context, uc UserContext, params map[strin
 		} `json:"bahan_asal"`
 	}
 	_ = json.Unmarshal(resp.Body, &list)
+	periode := FormatPeriodeIndo(start, end)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_pecah_barang", Pesan: "Tidak ditemukan riwayat pecah barang."}, 200
+		if periode != "" {
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_pecah_barang", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Pecah Barang).", periode)}, 200
+		}
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_pecah_barang", Pesan: "Tidak ada data riwayat pecah barang."}, 200
 	}
 	var b strings.Builder
-	b.WriteString("Riwayat Pecah Barang:\n")
+	if periode != "" {
+		b.WriteString(fmt.Sprintf("Riwayat Pecah Barang (%s):\n", periode))
+	} else {
+		b.WriteString("Riwayat Pecah Barang:\n")
+	}
 	for i, p := range list {
 		if i >= 10 {
 			break
@@ -1261,6 +1418,9 @@ func handleBacaPecahBarang(ctx context.Context, uc UserContext, params map[strin
 func handleBacaOpname(ctx context.Context, uc UserContext, params map[string]interface{}, _ ReferenceData) (AsistenResponse, int) {
 	start := getParamString(params, "start", "start_date")
 	end := getParamString(params, "end", "end_date")
+	if start != "" && end == "" {
+		end = start
+	}
 	path := "/api/opname"
 	if start != "" && end != "" {
 		path += fmt.Sprintf("?start=%s&end=%s", url.QueryEscape(start), url.QueryEscape(end))
@@ -1285,11 +1445,19 @@ func handleBacaOpname(ctx context.Context, uc UserContext, params map[string]int
 		} `json:"bahan"`
 	}
 	_ = json.Unmarshal(resp.Body, &list)
+	periode := FormatPeriodeIndo(start, end)
 	if len(list) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_opname", Pesan: "Tidak ditemukan riwayat stock opname."}, 200
+		if periode != "" {
+			return AsistenResponse{Status: "dibaca", Aksi: "baca_opname", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Stock Opname).", periode)}, 200
+		}
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_opname", Pesan: "Tidak ada data riwayat stock opname."}, 200
 	}
 	var b strings.Builder
-	b.WriteString("Riwayat Stock Opname:\n")
+	if periode != "" {
+		b.WriteString(fmt.Sprintf("Riwayat Stock Opname (%s):\n", periode))
+	} else {
+		b.WriteString("Riwayat Stock Opname:\n")
+	}
 	for i, o := range list {
 		if i >= 10 {
 			break
@@ -1325,7 +1493,7 @@ func handleBacaJurnalDapur(ctx context.Context, uc UserContext, params map[strin
 	}
 	_ = json.Unmarshal(resp.Body, &data)
 	if len(data.Jurnal) == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_jurnal_dapur", Pesan: fmt.Sprintf("Belum ada jurnal tutup buku dapur untuk %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_jurnal_dapur", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Jurnal Dapur).", FormatTanggalIndo(tgl))}, 200
 	}
 	var b strings.Builder
 	b.WriteString(fmt.Sprintf("Jurnal Dapur %s:\n", FormatTanggalIndo(tgl)))
@@ -1365,7 +1533,7 @@ func handleBacaSisaKemarin(ctx context.Context, uc UserContext, params map[strin
 		b.WriteString(fmt.Sprintf("• %s: %d pcs\n", s.Barang.NamaBarang, s.QtySisa))
 	}
 	if count == 0 {
-		return AsistenResponse{Status: "dibaca", Aksi: "baca_sisa_kemarin", Pesan: fmt.Sprintf("Tidak ada sisa roti layak jual untuk %s.", FormatTanggalIndo(tgl))}, 200
+		return AsistenResponse{Status: "dibaca", Aksi: "baca_sisa_kemarin", Pesan: fmt.Sprintf("Tidak ada data untuk %s (Sisa Roti Layak Jual).", FormatTanggalIndo(tgl))}, 200
 	}
 	return AsistenResponse{Status: "dibaca", Aksi: "baca_sisa_kemarin", Pesan: fmt.Sprintf("Sisa Layak Jual (%s):\n%s", FormatTanggalIndo(tgl), strings.TrimSpace(b.String()))}, 200
 }
@@ -1508,7 +1676,7 @@ func handleExportCatatanBesar(ctx context.Context, uc UserContext, params map[st
 	return AsistenResponse{
 		Status:   "dibaca",
 		Aksi:     "export_catatan_besar",
-		Pesan:    fmt.Sprintf("File Excel Catatan Besar (%s s/d %s) siap diunduh.", FormatTanggalIndo(start), FormatTanggalIndo(end)),
+		Pesan:    fmt.Sprintf("File Excel Catatan Besar (%s) siap diunduh.", FormatPeriodeIndo(start, end)),
 		FileName: fn,
 		FileMime: "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 		FileData: resp.Body,
